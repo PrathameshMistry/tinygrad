@@ -1,0 +1,68 @@
+name: RDNA3 SQTT software validation
+on:
+  push:
+    branches: [codex/rdna3-sqtt-evidence]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rdna3-sqtt-evidence
+  cancel-in-progress: false
+jobs:
+  software:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PYTHONFAULTHANDLER: '1'
+      OMP_NUM_THREADS: '1'
+      MAX_BUFFER_SIZE: '300000000'
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Python and AMD compilation library
+        uses: ./.github/actions/setup-tinygrad
+        with:
+          python-version: '3.13'
+          pydeps: 'pytest pytest-xdist hypothesis numpy mypy==2.3.1 ruff==0.16.4'
+          amd: 'true'
+      - name: Install matching LLVM disassembler and clang
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm21.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libllvm21 clang
+          llvm_path=$(dpkg-query -L libllvm21 | grep -m1 '/libLLVM\.so\.21')
+          test -f "$llvm_path"
+          echo "LLVM_PATH=$llvm_path" >> "$GITHUB_ENV"
+      - name: Run supplied paired pipeline
+        env:
+          SKIP_INSTALL: '1'
+          JOBS: '2'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rdna3-sqtt/logs"
+          bash validation/rdna3-sqtt/scripts/run_pipeline.sh "$RUNNER_TEMP/rdna3-sqtt" 2>&1 | tee "$RUNNER_TEMP/rdna3-sqtt/logs/console.log"
+      - name: Independently check complete results
+        if: always()
+        run: python validation/rdna3-sqtt/scripts/check_results.py "$RUNNER_TEMP/rdna3-sqtt/logs"
+      - name: Preserve provenance
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/rdna3-sqtt/logs"
+          {
+            echo "GitHub repository: $GITHUB_REPOSITORY"
+            echo "Evidence commit: $GITHUB_SHA"
+            echo "Source-only commit: 0c16bef7b167e077bd1617dbc5b6da964105d929"
+            echo "Workflow run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo 'CPU software validation only. No RDNA3 GPU or fresh hardware captures.'
+            echo 'Supplied implementation unchanged; validation setup automated with Codex.'
+          } > "$RUNNER_TEMP/rdna3-sqtt/logs/provenance.txt"
+          find "$RUNNER_TEMP/rdna3-sqtt/logs" -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/rdna3-sqtt/logs/SHA256SUMS"
+      - name: Upload all logs and JUnit XML
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdna3-sqtt-software-results
+          path: ${{ runner.temp }}/rdna3-sqtt/logs
+          if-no-files-found: error
+          retention-days: 30

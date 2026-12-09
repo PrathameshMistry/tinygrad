@@ -1,0 +1,1367 @@
+diff --git a/test/amd/test_sqtt_emu.py b/test/amd/test_sqtt_emu.py
+new file mode 100644
+index 000000000..c4c1a4b18
+--- /dev/null
++++ b/test/amd/test_sqtt_emu.py
+@@ -0,0 +1,132 @@
++#!/usr/bin/env python3
++"""SQTT traces of the mock gfx1100, end to end: run with DEV=MOCKKFD+AMD SQTT_BUFFER_SIZE=16 VIZ=-2.
++
++Every check here is structural (the trace decodes, maps to the program the waves ran, AMD's decoder reads it the same way) so it holds for a
++real RDNA3 GPU too. Timing accuracy against hardware is test_sqtt_model.py's TestReplayHardware."""
++import unittest
++import numpy as np
++from tinygrad import Device, Tensor, Context
++from tinygrad.device import ProfileProgramEvent
++from tinygrad.helpers import DEV
++from tinygrad.dtype import dtypes, AddrSpace
++from tinygrad.uop.ops import UOp, Ops, KernelInfo
++from tinygrad.runtime.ops_amd import ProfileSQTTEvent
++from tinygrad.renderer.amd.dsl import s, v
++from tinygrad.renderer.amd.sqtt import (decode, map_insts, LAYOUT_HEADER, WAVESTART, WAVEEND, INST, VALUINST, IMMEDIATE, IMMEDIATE_MASK,
++                                        VMEMEXEC, InstOp, MemSrc)
++from test.amd.test_sqtt_profiler import save_sqtt, custom_asm
++from test.amd.test_sqttmap import needs_rocprof
++
++def traces(data:list) -> tuple[dict, list]:
++  return {e.tag: e for e in data if isinstance(e, ProfileProgramEvent)}, [e for e in data if isinstance(e, ProfileSQTTEvent)]
++
++def run_asm_kernel(insts:list, threads:int, lds:int=0, groups:int=1) -> list:
++  def grid_asm(A:UOp) -> UOp:  # custom_asm with a workgroup count
++    if groups == 1: return custom_asm(A, insts, threads, lds)
++    buf = UOp.placeholder((lds,), dtypes.uint8, addrspace=AddrSpace.LOCAL) if lds else None
++    sink = UOp.sink(A, buf, UOp.special(threads, "lidx0"), UOp.special(groups, "gidx0"), arg=KernelInfo("asm"))
++    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=tuple([UOp.native(x).call() for x in insts]))))
++  with save_sqtt() as data:
++    Tensor.empty(1).custom_kernel(fxn=grid_asm)[0].realize()
++  return data
++
++@unittest.skipUnless(Device.DEFAULT == "AMD", "only runs on AMD")
++class TestSQTTEmu(unittest.TestCase):
++  @classmethod
++  def setUpClass(cls):
++    if not Device[Device.DEFAULT].sqtt_enabled: raise unittest.SkipTest("device must be in SQTT profiling mode")
++    if not (arch:=Device[Device.DEFAULT].arch).startswith("gfx11"): raise unittest.SkipTest(f"the SQTT model is gfx1100 only, not {arch}")
++    from tinygrad.runtime.autogen.amd.rdna3 import ins
++    cls.isa = ins
++
++  def test_results_unchanged(self):
++    a = np.arange(1000, dtype=np.float32)
++    with save_sqtt():
++      out = ((Tensor(a) + 1) * 2).numpy()
++    np.testing.assert_equal(out, (a + 1) * 2)
++
++  def test_trace_structure(self):
++    isa = self.isa
++    data = run_asm_kernel([isa.v_mov_b32_e32(v[1], 1), isa.s_endpgm()], 32 * 4, groups=8)
++    _, evs = traces(data)
++    self.assertGreater(len(evs), 0)
++    starts = 0
++    for e in evs:
++      with self.subTest(se=e.se):
++        pk = list(decode(e.blob))
++        self.assertIsInstance(pk[0], LAYOUT_HEADER)
++        self.assertEqual([p._time for p in pk], sorted(p._time for p in pk))
++        ws, we = [p for p in pk if isinstance(p, WAVESTART)], [p for p in pk if isinstance(p, WAVEEND)]
++        self.assertEqual(len(ws), len(we))
++        for st in ws: self.assertTrue(any(en._time > st._time and (en.cu, en.simd, en.wave) == (st.cu, st.simd, st.wave) for en in we))
++        if not e.itrace: self.assertFalse(any(isinstance(p, (INST, VALUINST, IMMEDIATE, IMMEDIATE_MASK)) for p in pk))
++        starts += len(ws)
++    if DEV.interface.startswith("MOCK"): self.assertEqual(starts, 8 * 4)  # every wave of the kernel, real hardware may drop tokens
++
++  def test_instruction_paths(self):
++    """each traced wave of an LDS + barrier kernel maps to the program in order, s_delay_alu and s_endpgm have no token"""
++    isa = self.isa
++    prog = [isa.v_lshlrev_b32_e32(v[1], 2, v[0]), isa.ds_store_b32(v[1], v[0]), isa.s_waitcnt(simm16=0xfc07), isa.s_barrier(),
++            isa.v_add_nc_u32_e32(v[2], 4, v[1]), isa.s_delay_alu(simm16=1), isa.v_and_b32_e32(v[2], 0x1ff, v[2]), isa.ds_load_b32(v[3], v[2]),
++            isa.s_waitcnt(simm16=0xfc07), isa.v_add_nc_u32_e32(v[3], 1, v[3]), isa.s_endpgm()]
++    data = run_asm_kernel(prog, 32 * 4, 1024)
++    prgs, evs = traces(data)
++    expected = [str(i) for i in prog if i.op_name not in ("S_DELAY_ALU", "S_ENDPGM")]
++    waves = 0
++    for e in (e for e in evs if e.itrace):
++      per_wave: dict[int, list[str]] = {}
++      for p, info in map_insts(e.blob, prgs[e.kern].lib, Device[Device.DEFAULT].arch):
++        if info is not None: per_wave.setdefault(info.wave, []).append(str(info.inst))
++      for w, got in per_wave.items():
++        with self.subTest(se=e.se, wave=w): self.assertEqual(got, expected)
++      waves += len(per_wave)
++      if per_wave: self.assertTrue(any(isinstance(p, VMEMEXEC) and p.src in (MemSrc.LDS, MemSrc.LDS_ALT) for p in decode(e.blob)))
++    self.assertGreater(waves, 0, "no wave landed on a traced SIMD")
++
++  def test_loop_branches(self):
++    isa = self.isa
++    prog = [isa.s_mov_b32(s[0], 3), isa.s_sub_u32(s[0], s[0], 1), isa.s_cmp_lg_u32(s[0], 0), isa.s_cbranch_scc1(simm16=-3), isa.s_endpgm()]
++    prgs, evs = traces(run_asm_kernel(prog, 32))
++    jumps = [p.op for e in evs if e.itrace for p in decode(e.blob) if isinstance(p, INST) and p.op in (InstOp.JUMP, InstOp.JUMP_NO)]
++    self.assertEqual(jumps, [InstOp.JUMP, InstOp.JUMP, InstOp.JUMP_NO])
++
++  def test_immediate_mask(self):
++    """test_sqtt_profiler.test_immediate_mask, which needs a GPU: two waves on SIMD 0 leave the barrier together, one IMMEDIATE_MASK"""
++    isa = self.isa
++    insts = [isa.s_barrier(), isa.s_delay_alu(1), isa.s_nop(0), isa.s_endpgm()]
++    prgs, evs = traces(run_asm_kernel(insts, 32 * 4))
++    masked = [info.inst for e in evs if e.itrace for p, info in map_insts(e.blob, prgs[e.kern].lib, Device[Device.DEFAULT].arch)
++              if isinstance(p, IMMEDIATE_MASK)]
++    self.assertEqual(masked, [isa.s_nop(0), isa.s_nop(0)])
++
++  def test_limit_se(self):
++    """SQTT_LIMIT_SE=1 masks every CU but the first one of shader engine 0, so every wave runs on the traced WGP"""
++    a = Tensor(np.arange(256, dtype=np.float32)).realize()
++    with Context(SQTT_LIMIT_SE=1), save_sqtt() as data:
++      (a + 1).realize()
++    _, evs = traces(data)
++    starts = [(e.se, p.cu) for e in evs for p in decode(e.blob) if isinstance(p, WAVESTART)]
++    self.assertEqual(set(starts), {(0, 0)})
++
++  @needs_rocprof
++  def test_rocprof_reads_the_same_times(self):
++    """AMD's rocprof-trace-decoder and tinygrad's decoder agree on every instruction time and on the wave lifetimes"""
++    from test.amd.test_sqtt_examples import run_rocprof_decoder
++    a = Tensor(np.arange(512, dtype=np.float32)).realize()
++    with save_sqtt() as data:
++      ((a + 1) * a).realize()
++    prgs, evs = traces(data)
++    checked = 0
++    for e in (e for e in evs if e.itrace):
++      pk = list(decode(e.blob))
++      if not any(isinstance(p, WAVESTART) and p.cu == 0 for p in pk): continue
++      occupancy, wave_insts = run_rocprof_decoder([e.blob], prgs[e.kern].lib, Device[Device.DEFAULT].arch)
++      ours = sorted(p._time for p, i in map_insts(e.blob, prgs[e.kern].lib, Device[Device.DEFAULT].arch)
++                    if i is not None and isinstance(p, (INST, VALUINST, IMMEDIATE, IMMEDIATE_MASK)) for _ in range(1))
++      self.assertEqual(ours, sorted(t + stall for insts in wave_insts for t, stall in insts[:-1]))
++      self.assertEqual(sum(1 for o in occupancy if o[4]), sum(isinstance(p, WAVESTART) for p in pk))
++      checked += 1
++    self.assertGreater(checked, 0)
++
++if __name__ == "__main__":
++  unittest.main()
+diff --git a/test/amd/test_sqtt_encoder.py b/test/amd/test_sqtt_encoder.py
+new file mode 100644
+index 000000000..682f9f4c7
+--- /dev/null
++++ b/test/amd/test_sqtt_encoder.py
+@@ -0,0 +1,88 @@
++#!/usr/bin/env python3
++"""SQTT encoder: make_packet, encode and timed_packets must be the exact inverse of decode."""
++import pickle, unittest
++from pathlib import Path
++import tinygrad
++from tinygrad.renderer.amd.sqtt import (decode, encode, make_packet, timed_packets, PACKET_TYPES_RDNA3, InstOp, AluSrc, MemSrc, LAYOUT_HEADER,
++                                        NOP, TS_DELTA_SHORT, TS_DELTA_OR_MARK, INST, VALUINST, IMMEDIATE, IMMEDIATE_MASK, WAVESTART, WAVEEND,
++                                        ALUEXEC, VMEMEXEC, WAVERDY)
++
++EXAMPLES_DIR = Path(tinygrad.__file__).parent.parent / "extra/sqtt/examples"
++
++def nibbles(blob:bytes, n:int) -> bytes: return bytes((blob[i // 2] >> (4 * (i & 1))) & 0xF for i in range(n))
++def fields(p) -> dict: return {k: getattr(p, k) for k in p._fields if k not in ("encoding", "delta") and not k.startswith("_")}
++
++class TestSQTTEncodeHardware(unittest.TestCase):
++  def test_roundtrip_every_stored_capture(self):
++    """re-encoding the decoded packets gives back the hardware stream, nibble for nibble, for RDNA3, RDNA4 and CDNA captures"""
++    blobs = 0
++    for arch in ("gfx1100", "gfx1200", "gfx950"):
++      for path in sorted((EXAMPLES_DIR / arch).glob("*.pkl")):
++        with open(path, "rb") as f: data = pickle.load(f)
++        for i, e in enumerate(x for x in data if type(x).__name__ == "ProfileSQTTEvent"):
++          with self.subTest(example=path.stem, arch=arch, event=i):
++            pk = list(decode(e.blob))
++            n = sum(p._size_nibbles for p in pk)
++            self.assertEqual(nibbles(encode(pk), n), nibbles(e.blob, n))
++            blobs += 1
++    self.assertGreater(blobs, 300, "stored captures missing")
++
++  def test_timed_reencode_keeps_every_time(self):
++    """dropping the hardware timestamp packets and rebuilding them with timed_packets keeps every packet's time (RDNA3)"""
++    for path in sorted((EXAMPLES_DIR / "gfx1100").glob("*.pkl")):
++      with open(path, "rb") as f: data = pickle.load(f)
++      for i, e in enumerate(x for x in data if type(x).__name__ == "ProfileSQTTEvent"):
++        with self.subTest(example=path.stem, event=i):
++          keep = [p for p in decode(e.blob) if not isinstance(p, NOP) and not type(p).__name__.startswith("TS_")]
++          events = [(p._time, type(p), fields(p)) for p in keep]
++          out = [p for p in decode(encode(timed_packets(events))) if not isinstance(p, NOP) and not type(p).__name__.startswith("TS_")]
++          self.assertEqual([(type(p), p._time, fields(p)) for p in out], [(c, t, f) for t, c, f in events])
++
++class TestSQTTEncodeSynthetic(unittest.TestCase):
++  def test_every_rdna3_packet_type(self):
++    samples = {INST: dict(wave=5, op=InstOp.LDS_RD), VALUINST: dict(wave=3), IMMEDIATE: dict(wave=7), IMMEDIATE_MASK: dict(mask=0b1010),
++               WAVESTART: dict(sa=1, simd=2, wgp=3, wave=9), WAVEEND: dict(sa=0, simd=3, wgp=1, wave=15), ALUEXEC: dict(src=AluSrc.VALU_SALU),
++               VMEMEXEC: dict(src=MemSrc.LDS_ALT), WAVERDY: dict(mask=0xff)}
++    for cls in PACKET_TYPES_RDNA3.values():
++      if cls is NOP: continue
++      with self.subTest(packet=cls.__name__):
++        p = make_packet(cls, **samples.get(cls, {}))
++        out = list(decode(encode([LAYOUT_HEADER.from_raw(0x68900191), p])))
++        self.assertIs(type(out[1]), cls)
++        self.assertEqual(fields(out[1]), fields(p))
++
++  def test_make_packet_rejects_bad_fields(self):
++    with self.assertRaises(TypeError): make_packet(INST, no_such_field=1)
++    with self.assertRaises(TypeError): make_packet(INST, encoding=0)
++    with self.assertRaises(RuntimeError): make_packet(VALUINST, wave=32)  # 5 bit field
++
++  def test_gaps_use_the_smallest_packet(self):
++    header = LAYOUT_HEADER.from_raw(0x68900191)
++    for gap in [0, 1, 3, 4, 7, 8, 19, 20, 21, 1000, 1 << 30]:
++      with self.subTest(gap=gap):
++        pk = timed_packets([(100, VALUINST, dict(wave=1)), (100 + gap, VALUINST, dict(wave=2))])
++        kinds = [type(p) for p in pk]
++        if gap <= 7: self.assertEqual(kinds, [TS_DELTA_OR_MARK, VALUINST, VALUINST])  # VALUINST holds up to 7 cycles
++        elif gap <= 19: self.assertEqual(kinds, [TS_DELTA_OR_MARK, VALUINST, TS_DELTA_SHORT, VALUINST])
++        else: self.assertEqual(kinds, [TS_DELTA_OR_MARK, VALUINST, TS_DELTA_OR_MARK, VALUINST])
++        out = [p for p in decode(encode([header] + pk)) if isinstance(p, VALUINST)]
++        self.assertEqual([(p._time, p.wave) for p in out], [(100, 1), (100 + gap, 2)])
++
++  def test_packets_without_delta(self):
++    # a gap in front of a packet without a delta field always needs a timestamp packet, even a 1 cycle gap
++    pk = timed_packets([(0, VALUINST, {}), (1, LAYOUT_HEADER, dict(layout=3))])
++    self.assertEqual([type(p) for p in pk], [VALUINST, TS_DELTA_OR_MARK, LAYOUT_HEADER])
++
++  def test_unsorted_events_raise(self):
++    with self.assertRaises(ValueError): timed_packets([(10, VALUINST, {}), (9, VALUINST, {})])
++
++  def test_padding(self):
++    for n in range(40):
++      with self.subTest(packets=n):
++        blob = encode([make_packet(VALUINST, wave=1)] * n)
++        self.assertEqual(len(blob) % 32, 0)
++        self.assertEqual(nibbles(blob, len(blob) * 2)[3 * n:3 * n + 16], bytes(16))  # decode needs 16 nibbles after the last packet
++        self.assertEqual(sum(isinstance(p, VALUINST) for p in decode(blob)), n)
++
++if __name__ == "__main__":
++  unittest.main()
+diff --git a/test/amd/test_sqtt_model.py b/test/amd/test_sqtt_model.py
+new file mode 100644
+index 000000000..2d8c4dd83
+--- /dev/null
++++ b/test/amd/test_sqtt_model.py
+@@ -0,0 +1,247 @@
++#!/usr/bin/env python3
++"""gfx1100 SQTT timing model (test/mockgpu/amd/sqtt_model.py): unit rules, emulator path recording, and replay against stored hardware captures.
++
++The replay thresholds below are the accuracy measured when the model was written. They guard against regressions; they are not an agreed
++cycle tolerance for the bounty, see test/mockgpu/amd/sqtt_replay.py for the measurement boundary."""
++import ctypes, pickle, unittest
++from pathlib import Path
++import tinygrad
++from tinygrad.helpers import Context
++from tinygrad.renderer.amd.dsl import s, v
++from tinygrad.renderer.amd.sqtt import (decode, map_insts, InstOp, INST, VALUINST, IMMEDIATE, IMMEDIATE_MASK, WAVESTART, WAVEEND,
++                                        LAYOUT_HEADER)
++from tinygrad.runtime.autogen.amd.rdna3 import ins as isa
++from test.mockgpu.amd.sqtt_model import Wave, GFX1100, simulate, dispatch, sqtt_blob, _classify, SLOTS
++from test.mockgpu.amd.sqtt_replay import replay_file
++
++EXAMPLES_DIR = Path(tinygrad.__file__).parent.parent / "extra/sqtt/examples/gfx1100"
++
++def program(*insts) -> dict:
++  out, pc = {}, 0
++  for i in insts:
++    out[pc] = i
++    pc += i.size()
++  return out
++
++def run(insts:dict, n:int=1, simd=lambda i: 0, wg=lambda i: 0) -> list[Wave]:
++  return simulate(insts, [Wave(i, wg(i), 0, 0, simd(i), i, 0, list(insts)) for i in range(n)])
++
++class TestClassifyMatchesHardware(unittest.TestCase):
++  def test_packet_kinds(self):
++    """every instruction the hardware traced gets the packet kind the hardware emitted for it"""
++    checked = 0
++    for path in sorted(EXAMPLES_DIR.glob("*.pkl")):
++      with open(path, "rb") as f: data = pickle.load(f)
++      libs = {e.tag: e.lib for e in data if type(e).__name__ == "ProfileProgramEvent"}
++      for e in (e for e in data if type(e).__name__ == "ProfileSQTTEvent" and e.itrace):
++        try: mapped = list(map_insts(e.blob, libs[e.kern], "gfx1100"))
++        except KeyError: continue  # profile_call: the wave runs on CU 3, map_insts only follows CU 0
++        for p, info in mapped:
++          if info is None: continue
++          hw = "IMMEDIATE" if isinstance(p, (IMMEDIATE, IMMEDIATE_MASK)) else "VALUINST" if isinstance(p, VALUINST) else p.op
++          model = _classify(info.inst).packet
++          with self.subTest(example=path.stem, inst=str(info.inst)):
++            self.assertEqual(InstOp.JUMP if hw is InstOp.JUMP_NO else hw, model)
++          checked += 1
++    self.assertGreater(checked, 1000)
++
++class TestModelRules(unittest.TestCase):
++  def test_delay_alu_valu_dep(self):
++    for delay, gap in [(None, 1), (1, GFX1100.valu_dep)]:  # VALU_DEP_1
++      insts = program(isa.v_mov_b32_e32(v[0], 1), *([isa.s_delay_alu(simm16=delay)] if delay else []), isa.v_add_nc_u32_e32(v[1], v[0], v[0]),
++                      isa.s_endpgm())
++      w = run(insts)[0]
++      self.assertEqual(w.issue[-2] - w.issue[0], gap)
++
++  def test_delay_alu_salu_cycle(self):
++    insts = program(isa.s_mov_b32(s[0], 1), isa.s_delay_alu(simm16=9), isa.s_add_u32(s[1], s[0], 1), isa.s_endpgm())  # SALU_CYCLE_1
++    w = run(insts)[0]
++    self.assertEqual(w.issue[2] - w.issue[0], 2)
++
++  def test_delay_alu_skip(self):
++    # instid0 VALU_DEP_1 on the next instruction, instid1 VALU_DEP_1 on the one after it (InstSkip NEXT): simm16 = 1 | 1 << 4 | 1 << 7
++    insts = program(isa.v_mov_b32_e32(v[0], 1), isa.s_delay_alu(simm16=0x91), isa.v_add_nc_u32_e32(v[1], v[0], v[0]),
++                    isa.v_add_nc_u32_e32(v[2], v[1], v[1]), isa.s_endpgm())
++    w = run(insts)[0]
++    self.assertEqual([w.issue[2] - w.issue[0], w.issue[3] - w.issue[2]], [GFX1100.valu_dep, GFX1100.valu_dep])
++
++  def test_valu_port_is_per_simd(self):
++    insts = program(*[isa.v_mov_b32_e32(v[i], i) for i in range(4)], isa.s_endpgm())
++    same = run(insts, 2)
++    self.assertEqual(sorted(same[0].issue[:4] + same[1].issue[:4]), list(range(same[0].issue[0], same[0].issue[0] + 8)))
++    apart = run(insts, 2, simd=lambda i: 2 * i)
++    self.assertEqual(apart[0].issue, apart[1].issue)
++
++  def test_immediates_of_two_waves_merge(self):
++    insts = program(isa.s_nop(0), isa.s_endpgm())
++    waves = run(insts, 2)
++    pk = [p for p in decode(sqtt_blob([(insts, waves)], se=0)) if isinstance(p, (IMMEDIATE, IMMEDIATE_MASK))]
++    self.assertEqual([(type(p), p.mask) for p in pk], [(IMMEDIATE_MASK, 0b11)])
++
++  def test_barrier_releases_the_workgroup_together(self):
++    # wave 0 runs a dependent VALU chain before the barrier, the two other waves of its workgroup go straight to it
++    chain = [x for _ in range(6) for x in (isa.s_delay_alu(simm16=1), isa.v_add_nc_u32_e32(v[0], v[0], v[0]))]
++    insts = program(isa.v_mov_b32_e32(v[0], 1), *chain, isa.s_barrier(), isa.s_nop(0), isa.s_endpgm())
++    pcs = list(insts)
++    waves = simulate(insts, [Wave(0, 0, 0, 0, 0, 0, 0, pcs), Wave(1, 0, 0, 0, 2, 0, 0, pcs[-3:]), Wave(2, 0, 0, 0, 2, 1, 0, pcs[-3:])])
++    arrivals = [w.issue[-3] for w in waves]
++    self.assertEqual(max(arrivals), arrivals[0])
++    self.assertEqual({w.issue[-2] for w in waves}, {arrivals[0] + GFX1100.barrier})
++
++  def test_barrier_that_cannot_complete_raises(self):
++    # both waves of the workgroup want the same (simd, slot): the second never launches, so the first waits on the barrier forever
++    insts = program(isa.s_barrier(), isa.s_endpgm())
++    with self.assertRaisesRegex(RuntimeError, "barrier"):
++      simulate(insts, [Wave(0, 0, 0, 0, 0, 0, 0, list(insts)), Wave(1, 0, 0, 0, 0, 0, 0, list(insts))])
++
++  def test_lds_store_wait(self):
++    insts = program(isa.ds_store_b32(v[0], v[1]), isa.s_waitcnt(simm16=0xfc07), isa.s_endpgm())  # lgkmcnt(0)
++    w = run(insts)[0]
++    self.assertEqual(w.issue[1] - w.issue[0], GFX1100.lds_issue_exec + GFX1100.lds_store)
++    self.assertEqual(w.mem, [(w.issue[0] + GFX1100.lds_issue_exec, "LDS")])
++
++  def test_memory_op_waits_for_valu(self):
++    insts = program(isa.v_mov_b32_e32(v[1], 1), isa.ds_store_b32(v[0], v[1]), isa.s_endpgm())
++    w = run(insts)[0]
++    self.assertEqual(w.issue[1] - w.issue[0], GFX1100.valu_exec + GFX1100.mem_after_valu)
++
++  def test_branch_packets(self):
++    # a 3 iteration scalar loop: JUMP twice, JUMP_NO once
++    insts = program(isa.s_mov_b32(s[0], 3), isa.s_sub_u32(s[0], s[0], 1), isa.s_cmp_lg_u32(s[0], 0), isa.s_cbranch_scc1(simm16=-3), isa.s_endpgm())
++    pcs = list(insts)
++    path = pcs[:1] + pcs[1:4] * 3 + pcs[4:]
++    waves = simulate(insts, [Wave(0, 0, 0, 0, 0, 0, 0, path)])
++    ops = [p.op for p in decode(sqtt_blob([(insts, waves)], se=0)) if isinstance(p, INST) and p.op in (InstOp.JUMP, InstOp.JUMP_NO)]
++    self.assertEqual(ops, [InstOp.JUMP, InstOp.JUMP, InstOp.JUMP_NO])
++
++  def test_unrecorded_wave_has_start_and_end_only(self):
++    insts = program(isa.s_endpgm())
++    w = simulate(insts, [Wave(0, 0, 0, 0, 0, 0, 100, None)])[0]
++    pk = list(decode(sqtt_blob([(insts, [w])], se=0)))
++    self.assertEqual([type(p) for p in pk if not type(p).__name__.startswith(("TS_", "NOP"))], [LAYOUT_HEADER, WAVESTART, WAVEEND])
++    self.assertGreater(w.end, w.start)
++
++class TestDispatch(unittest.TestCase):
++  def test_round_robin(self):
++    waves = dispatch([[0]] * 12, 1, n_se=6, start=0, first_se=1)
++    self.assertEqual([w.se for w in waves], [1, 2, 3, 4, 5, 0] * 2)
++    self.assertEqual([w.cu for w in waves], [0] * 6 + [1] * 6)
++
++  def test_workgroup_waves_alternate_cus(self):
++    waves = dispatch([[0]] * 8, 4, n_se=6, start=0)  # two 4 wave workgroups, the second lands on another shader engine
++    self.assertEqual([(w.simd, w.slot) for w in waves[:4]], [(0, 0), (2, 0), (0, 1), (2, 1)])
++    self.assertEqual([w.start for w in waves[:4]], [0, 1, 2, 3])
++
++  def test_cu_mask(self):
++    masks = {se: 0 for se in range(6)} | {3: 1 << (2 * 2)}  # only CU 4 of shader engine 3, that is WGP 2
++    waves = dispatch([[0]] * 5, 1, n_se=6, start=0, cu_masks=masks)
++    self.assertEqual({(w.se, w.cu) for w in waves}, {(3, 2)})
++    with self.assertRaises(RuntimeError): dispatch([[0]], 1, n_se=6, start=0, cu_masks={se: 0 for se in range(6)})
++
++  def test_slots_are_reused_after_the_wave_ends(self):
++    insts = program(isa.v_mov_b32_e32(v[0], 1), isa.s_endpgm())
++    n = 2 * SLOTS + 3
++    waves = simulate(insts, dispatch([list(insts)] * n, 1, n_se=1, start=0, cu_masks={0: 1}))  # one WGP takes every workgroup
++    spans: dict[tuple[int, int], list[tuple[int, int]]] = {}
++    for w in waves: spans.setdefault((w.simd, w.slot), []).append((w.start, w.end))
++    for key, ss in spans.items():
++      for (s0, e0), (s1, _) in zip(ss, ss[1:]): self.assertGreater(s1, e0, f"slot {key} reused while busy")
++
++class TestEmulatorPaths(unittest.TestCase):
++  def _kernel(self, insts):
++    code = b"".join(i.to_bytes() for i in insts)
++    return (ctypes.c_char * len(code)).from_buffer_copy(code), len(code)
++
++  def test_loop_path(self):
++    from test.mockgpu.amd.emu import run_asm
++    prog = [isa.s_mov_b32(s[0], 3), isa.s_sub_u32(s[0], s[0], 1), isa.s_cmp_lg_u32(s[0], 0), isa.s_cbranch_scc1(simm16=-3),
++            isa.v_mov_b32_e32(v[1], 0), isa.s_endpgm()]
++    kernel, size = self._kernel(prog)
++    paths: list = []
++    self.assertEqual(run_asm(ctypes.addressof(kernel), size, 2, 1, 1, 64, 1, 1, 0, arch="rdna3", paths=paths), 0)
++    self.assertEqual(paths, [[0, 4, 8, 12, 4, 8, 12, 4, 8, 12, 16, 20]] * 4)  # 2 workgroups of 2 waves
++    self.assertEqual(run_asm(ctypes.addressof(kernel), size, 2, 1, 1, 64, 1, 1, 0, arch="rdna3"), 0)  # no recording without paths
++
++  def test_lane_dependent_path(self):
++    from test.mockgpu.amd.emu import run_asm
++    # waves whose lanes all fail the compare skip the store: v_cmpx_gt_u32(32 > tid) keeps lanes of wave 0 only
++    prog = [isa.v_cmpx_gt_u32_e32(32, v[0]), isa.s_cbranch_execz(simm16=1), isa.v_mov_b32_e32(v[1], 1), isa.s_endpgm()]
++    kernel, size = self._kernel(prog)
++    paths: list = []
++    run_asm(ctypes.addressof(kernel), size, 1, 1, 1, 64, 1, 1, 0, arch="rdna3", paths=paths)
++    self.assertEqual(paths, [[0, 4, 8, 12], [0, 4, 12]])
++
++  def test_long_path_is_dropped(self):
++    from test.mockgpu.amd.emu import run_asm
++    prog = [isa.s_mov_b32(s[0], 3), isa.s_sub_u32(s[0], s[0], 1), isa.s_cmp_lg_u32(s[0], 0), isa.s_cbranch_scc1(simm16=-3), isa.s_endpgm()]
++    kernel, size = self._kernel(prog)
++    paths: list = []
++    with Context(SQTT_EMU_MAX_BLOCKS=3):
++      run_asm(ctypes.addressof(kernel), size, 1, 1, 1, 32, 1, 1, 0, arch="rdna3", paths=paths)
++    self.assertEqual(paths, [None])
++    paths = []
++    with Context(SQTT_EMU_TRACE_MB=0):  # no memory budget: one word per wave, the count, so every path is dropped
++      run_asm(ctypes.addressof(kernel), size, 1, 1, 1, 32, 1, 1, 0, arch="rdna3", paths=paths)
++    self.assertEqual(paths, [None])
++
++class TestMockTraceBuffer(unittest.TestCase):
++  """the mock GPU's side of THREAD_TRACE_FINISH: what lands in the trace buffer"""
++  def setUp(self):
++    from test.mockgpu.amd.amdgpu import AMDGPU
++    self.gpu = AMDGPU(0)
++    self.insts = program(isa.v_mov_b32_e32(v[0], 1), isa.s_endpgm())
++    self.gpu.sqtt_pending = [(self.insts, simulate(self.insts, dispatch([list(self.insts)] * 64, 1, n_se=6, start=0)))]
++    self.buf = (ctypes.c_uint8 * (1 << 16))()
++
++  def test_disabled_until_enabled(self):
++    from test.mockgpu.amd.amdgpu import AMDGPU, regCOMPUTE_THREAD_TRACE_ENABLE
++    gpu = AMDGPU(0)
++    self.assertFalse(gpu.thread_trace_enabled)
++    gpu.regs[regCOMPUTE_THREAD_TRACE_ENABLE] = 1
++    self.assertTrue(gpu.thread_trace_enabled)
++    gpu.regs[regCOMPUTE_THREAD_TRACE_ENABLE] = 0
++    self.assertFalse(gpu.thread_trace_enabled)
++
++  def test_nothing_traced_writes_nothing(self):
++    self.gpu.sqtt_pending = []
++    self.assertEqual(self.gpu.sqtt_write(0, ctypes.addressof(self.buf), len(self.buf)), 0)
++
++  def test_write(self):
++    n = self.gpu.sqtt_write(0, ctypes.addressof(self.buf), len(self.buf))
++    self.assertEqual(bytes(self.buf[:n]), sqtt_blob(self.gpu.sqtt_pending, se=0))
++    self.assertEqual(sum(isinstance(p, WAVESTART) for p in decode(bytes(self.buf[:n]))), 64 // 6 + 1)  # se 0 gets every 6th workgroup
++
++  def test_full_buffer_keeps_last_32_bytes_free(self):
++    n = self.gpu.sqtt_write(0, ctypes.addressof(self.buf), 96)
++    self.assertEqual(n, 64)
++    self.assertEqual(bytes(self.buf[n:96]), bytes(32))
++    self.assertIsInstance(next(decode(bytes(self.buf[:n]))), LAYOUT_HEADER)
++
++class TestReplayHardware(unittest.TestCase):
++  """the model against stored gfx1100 hardware captures, off-chip events pinned (see sqtt_replay.py)"""
++  # capture -> (free-running exact, one-step exact, one-step |err|<=1, max free-running |err|) as measured, in %
++  expected = {
++    "profile_sync_run_0": (37.5, 66.6, 87.5, 5), "profile_sync_run_1": (37.5, 66.6, 87.5, 5),
++    "profile_gemm_run_0": (31.4, 90.3, 95.5, 32), "profile_gemm_run_1": (31.4, 89.9, 95.1, 33),
++    "profile_plus_run_0": (87.5, 87.5, 100.0, 1), "profile_plus_run_1": (87.5, 87.5, 100.0, 1),
++  }
++  def test_accuracy(self):
++    for name, (free, step, step1, max_err) in self.expected.items():
++      scores = replay_file(str(EXAMPLES_DIR / f"{name}.pkl"))
++      self.assertTrue(scores, f"{name}: nothing to replay")
++      for sc in scores:
++        with self.subTest(capture=sc.name):
++          self.assertGreater(sc.scored, 0)
++          self.assertGreaterEqual(100 * sc.exact / sc.scored, free)
++          self.assertGreaterEqual(100 * sc.step_exact / sc.step_scored, step)
++          self.assertGreaterEqual(100 * sc.step_within1 / sc.step_scored, step1)
++          self.assertLessEqual(sc.max_err, max_err)
++
++  def test_runs_agree(self):
++    """the SRAM-only part of a kernel is deterministic on hardware, so two runs must score the same once off-chip events are pinned"""
++    for k in ("sync", "plus"):
++      a, b = (replay_file(str(EXAMPLES_DIR / f"profile_{k}_run_{r}.pkl")) for r in (0, 1))
++      self.assertEqual([(x.scored, x.exact, x.step_exact) for x in a], [(x.scored, x.exact, x.step_exact) for x in b])
++
++if __name__ == "__main__":
++  unittest.main()
+diff --git a/test/mockgpu/amd/README b/test/mockgpu/amd/README
+index 90b519987..0fc4106a8 100644
+--- a/test/mockgpu/amd/README
++++ b/test/mockgpu/amd/README
+@@ -7,7 +7,9 @@ Test with `pytest -n12 test/amd/`
+ * test/mockgpu/amd/emu.py -- an emulator for RDNA that runs in tinygrad with `DEV=MOCK{KFD|KFD|USB}+AMD`
+ * generate.py -- extract assembly format + instruction pseudocode from AMD XML + PDF
+ * test/mockgpu/amd/pcode.py -- pseudocode to UOp transformation
+-* sqtt.py -- SQTT parser
++* sqtt.py -- SQTT parser and encoder
++* test/mockgpu/amd/sqtt_model.py -- gfx1100 cycle model: turns the wave paths the emulator records into the SQTT trace the mock GPU writes
++* test/mockgpu/amd/sqtt_replay.py -- scores the model against the hardware captures in extra/sqtt/examples/gfx1100
+ 
+ The code should be as readable and deduplicated as possible. emu (in test/mockgpu/amd/) shouldn't be required for dsl.
+ 
+@@ -36,3 +38,6 @@ IMPORTANT: if a test is failing in the emulator, it's an instruction bug. Use DE
+ 
+ Currently, only RDNA3 is well supported, but when finished, this will support RDNA3+RDNA4+CDNA in ~3000 lines.
+ Get line count with `cloc --by-file tinygrad/renderer/amd/*.py`
++
++SQTT on the emulator: `DEV=MOCKKFD+AMD SQTT_BUFFER_SIZE=16 VIZ=-2 pytest test/amd/test_sqtt_emu.py`, model accuracy against hardware:
++`python -m test.mockgpu.amd.sqtt_replay extra/sqtt/examples/gfx1100/*.pkl`
+diff --git a/test/mockgpu/amd/amdgpu.py b/test/mockgpu/amd/amdgpu.py
+index a55b5192f..9e145b18f 100644
+--- a/test/mockgpu/amd/amdgpu.py
++++ b/test/mockgpu/amd/amdgpu.py
+@@ -25,6 +25,11 @@ regSQ_THREAD_TRACE_STATUS = 0x39f4 + amd_gpu.GC_BASE__INST0_SEG1
+ regCP_PERFMON_CNTL = 0x3808 + amd_gpu.GC_BASE__INST0_SEG1
+ regCPG_PERFCOUNTER1_LO = 0x3000 + amd_gpu.GC_BASE__INST0_SEG1
+ regGUS_PERFCOUNTER_HI = 0x3643 + amd_gpu.GC_BASE__INST0_SEG1
++regCOMPUTE_THREAD_TRACE_ENABLE = 0x1bbe + amd_gpu.GC_BASE__INST0_SEG0
++regCOMPUTE_STATIC_THREAD_MGMT_SE = [x + amd_gpu.GC_BASE__INST0_SEG0 for x in (0x1bb6, 0x1bb7, 0x1bb9, 0x1bba, 0x1bcb, 0x1bcc, 0x1bcd, 0x1bce)]
++regSQ_THREAD_TRACE_MASK = 0x39ed + amd_gpu.GC_BASE__INST0_SEG1
++regSQ_THREAD_TRACE_TOKEN_MASK = 0x39ee + amd_gpu.GC_BASE__INST0_SEG1
++SQ_TT_TOKEN_EXCLUDE_ITRACE = (1 << 2) | (1 << 8)  # VALUINST and INST
+ 
+ # RDNA 4
+ regSQ_THREAD_TRACE_BUF0_BASE_LO = 0x39e7 + amd_gpu.GC_BASE__INST0_SEG1
+@@ -209,9 +214,11 @@ class PM4Executor(AMDQueue):
+ 
+     assert 0 < self.kernel_text_size <= prg_sz, "Invalid prg ptr or text size"
+     from test.mockgpu.amd.emu import run_asm
++    paths: list[list[int]|None]|None = [] if self.gpu.thread_trace_enabled else None
+     err = run_asm(prg_addr, self.kernel_text_size, gl[0], gl[1], gl[2], lc[0], lc[1], lc[2], args_addr,
+-                  rsrc2, scratch_size, self.gpu.arch, self.kernel_name)
++                  rsrc2, scratch_size, self.gpu.arch, self.kernel_name, paths=paths)
+     if err != 0: raise RuntimeError("remu does not support the new instruction introduced in this kernel")
++    if paths is not None: self.gpu.sqtt_dispatch(bytes(to_mv(prg_addr, self.kernel_text_size)), (lc[0]*lc[1]*lc[2] + 31) // 32, paths)
+ 
+   def _exec_indirect_buffer(self, n):
+     addr_lo = self._next_dword()
+@@ -237,9 +244,11 @@ class PM4Executor(AMDQueue):
+             buf_addr = ((self.gpu.regs[regSQ_THREAD_TRACE_BUF0_SIZE]&0xf)<<32|self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE])<<12
+           else:
+             buf_addr = ((self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE_HI])<<32|self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE_LO])<<12
+-          wptr_val = ((buf_addr if MOCKGPU_ARCH == "rdna3" else 0) // 32) & 0x1FFFFFFF
++          written = self.gpu.sqtt_write(se, buf_addr, (self.gpu.regs[regSQ_THREAD_TRACE_BUF0_SIZE] >> 8 & 0x3fffff) << 12)
++          wptr_val = (((buf_addr if MOCKGPU_ARCH == "rdna3" else 0) + written) // 32) & 0x1FFFFFFF
+           self.gpu.regs[regSQ_THREAD_TRACE_WPTR] = wptr_val
+         self.gpu.regs.grbm_index = old_idx
++        self.gpu.sqtt_pending.clear()
+       case _: pass # NOTE: for now most events aren't emulated
+ 
+ class SDMAExecutor(AMDQueue):
+@@ -341,6 +350,41 @@ class AMDGPU(VirtGPU):
+     self.mapped_ranges = set()
+     self.queues = []
+     self.arch = MOCKGPU_ARCH
++    # SQTT: dispatches simulated since the last THREAD_TRACE_FINISH, the trace clock, the shader engine the next workgroup goes to
++    self.sqtt_pending: list = []
++    self.sqtt_clock, self.sqtt_next_se = 0, 1
++
++  @property
++  def thread_trace_enabled(self) -> bool:
++    if self.arch != "rdna3": return False  # the timing model is gfx1100 only
++    try: return bool(self.regs[regCOMPUTE_THREAD_TRACE_ENABLE] & 1)
++    except KeyError: return False
++
++  def _reg(self, addr:int, se:int, default:int) -> int: return self.regs.regs.get((addr, se), default)
++
++  def sqtt_dispatch(self, code:bytes, n_waves:int, paths:list[list[int]|None]):
++    """schedule a traced dispatch on the timing model, its packets are written at the next THREAD_TRACE_FINISH"""
++    from test.mockgpu.amd.sqtt_model import dispatch, simulate
++    from tinygrad.viz.serve import amd_decode
++    if (dropped:=sum(p is None for p in paths)):
++      print(f"mockgpu: SQTT has no instruction timing for {dropped} waves, their paths are over SQTT_EMU_MAX_BLOCKS or SQTT_EMU_TRACE_MB")
++    masks = {se: self._reg(reg, 0, 0xffffffff) for se, reg in enumerate(regCOMPUTE_STATIC_THREAD_MGMT_SE[:self.regs.n_se])}
++    # the first waves start 1000 cycles after the previous dispatch ended, the gap between kernels is not modeled
++    waves = dispatch(paths, n_waves, self.regs.n_se, self.sqtt_clock + 1000, self.sqtt_next_se, masks)
++    simulate(insts:=amd_decode(code, "rdna3"), waves)
++    self.sqtt_pending.append((insts, waves))
++    self.sqtt_clock = max(w.end for w in waves) if waves else self.sqtt_clock
++    self.sqtt_next_se = (waves[-1].se + 1) % self.regs.n_se if waves else self.sqtt_next_se
++
++  def sqtt_write(self, se:int, buf_addr:int, size:int) -> int:
++    """write the trace of shader engine se to its buffer, return the bytes written. Like the hardware, a full buffer keeps its last 32 bytes"""
++    if not self.sqtt_pending: return 0
++    from test.mockgpu.amd.sqtt_model import sqtt_blob
++    itrace = not self._reg(regSQ_THREAD_TRACE_TOKEN_MASK, se, 0) & SQ_TT_TOKEN_EXCLUDE_ITRACE
++    blob = sqtt_blob(self.sqtt_pending, se, self._reg(regSQ_THREAD_TRACE_MASK, se, 0) & 3, itrace)
++    if len(blob) > size - 32: blob = blob[:max(0, size - 32)]
++    ctypes.memmove(self.translate_addr(buf_addr), blob, len(blob))
++    return len(blob)
+ 
+   def translate_addr(self, addr:int) -> int: return addr
+   def map_range(self, vaddr, size): self.mapped_ranges.add((vaddr, size))
+diff --git a/test/mockgpu/amd/emu.py b/test/mockgpu/amd/emu.py
+index 37ac15c42..7375cd607 100644
+--- a/test/mockgpu/amd/emu.py
++++ b/test/mockgpu/amd/emu.py
+@@ -1864,8 +1864,18 @@ pm_post_lift = PatternMatcher([
+ # instructions that directly read/write PC
+ PC_INSTS = ("S_GETPC", "S_SETPC")
+ 
++# path recording for the SQTT timing model: each wave owns `words` u32s in host memory, [count, block pc, block pc, ...]
++trace_slot = UOp.param(-1, dtypes.int64, name="trace_slot", addrspace=AddrSpace.ALU)
++
++def trace_block(block_pc:int, words:int) -> UOp:
++  """append block_pc to the wave's path, the count keeps growing past the end so the reader sees the overflow"""
++  count = _Ctx.vmem.index(trace_slot).load()
++  entry = _Ctx.vmem.index((trace_slot + 1 + count.cast(dtypes.int64)).valid(count < _c(words - 1)))
++  return UOp.sink(entry.store(_c(block_pc)), _Ctx.vmem.index(trace_slot).store(count + _c(1)), arg=KernelInfo("emu_trace"))
++
+ @rewrite_group(replay="emu_process_replay")
+-def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
++def lift(code:bytes, arch:str, dispatch:tuple, name:str="", trace:tuple[int, int]|None=None) -> UOp:
++  """trace=(word address, words per wave) records the blocks each wave runs, wave w of workgroup g at word address + (g*n_waves+w)*words"""
+   insts = amd_decode(code, "cdna" if arch.startswith("cdna") else arch)
+   assert not any(getattr(inst, "op_name", "").startswith(PC_INSTS) for inst in insts.values()), f"instruction stream cannot contain {PC_INSTS}"
+   cfg = get_cfg(insts)
+@@ -1906,6 +1916,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
+     if routed:
+       target = cond.where(taken, fallthrough) if len(cfg["paths"][block_pc]) == 2 else taken
+       instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
++    if trace is not None: instructions.append(lower_body(trace_block(block_pc, trace[1])))
+     bufs = dedup([b for call in instructions for b in call.src[1:] if b.op is Ops.PARAM or b.addrspace is AddrSpace.ALU])
+     params = {b:UOp.param(i, b.dtype, b.shape, addrspace=b.addrspace) for i,b in enumerate(bufs)}
+     linear = list(params.values())
+@@ -1941,6 +1952,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
+     call = block_calls[block_pc]
+     bufs = call.src_without_body
+     values = {_Ctx.scratch_stride:_c(scratch_size)}
++    if trace is not None: values[trace_slot] = _c(trace[0], dtypes.int64) + scopes[0].cast(dtypes.int64) * _c(n_waves * trace[1], dtypes.int64)
+     if routed:
+       dsts = {kind:dst for dst,kind in cfg["paths"][block_pc].items()}
+       values.update({taken:_c(dsts[COND_TAKEN], dtypes.int), fallthrough:_c(dsts[COND_NOT_TAKEN], dtypes.int)} if len(dsts) == 2
+@@ -1952,7 +1964,8 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
+     # add gates and wave range to the CALL
+     w = UOp.range(n_waves, 0, dtype=dtypes.int)
+     gates = (UOp.range(params[bufs.index(route)][w].load().eq(params[-1]).cast(dtypes.int), 1, dtype=dtypes.int),) if routed else ()
+-    call_args = [p if b.addrspace is AddrSpace.ALU else p.after(*gates, w).shrink(((w*s, (w+1)*s),))
++    call_args = [(p + w.cast(dtypes.int64) * _c(trace[1], dtypes.int64) if trace is not None and b is trace_slot else p)
++                 if b.addrspace is AddrSpace.ALU else p.after(*gates, w).shrink(((w*s, (w+1)*s),))
+                  if (s:=buffers[b][1]) else p.after(*gates, w) for b,p in zip(bufs, params)]
+     return UOp.group(call.body.call(*call_args), *gates, w).end(*gates).end(w).sink(arg=KernelInfo("emu_waves")).call(*args)
+   def emit_dispatch(regions:list[CFGRegion], scopes:tuple[UOp, ...], end:UOp) -> UOp:
+@@ -1976,17 +1989,33 @@ dispatch_cache:dict[tuple, UOp] = {}
+ 
+ RELIFT = ContextVar("RELIFT", 0) # lift and recompile to assembly N times
+ REPLAY_EMU = ContextVar("REPLAY_EMU", 0)
++SQTT_EMU_MAX_BLOCKS = ContextVar("SQTT_EMU_MAX_BLOCKS", 4096) # blocks recorded per wave for the SQTT model, a longer path is dropped
++SQTT_EMU_TRACE_MB = ContextVar("SQTT_EMU_TRACE_MB", 256)       # memory for the paths of one dispatch, big dispatches record fewer blocks a wave
++
++# host memory the recording kernels write to, reused across dispatches. It only grows, a new address is a new dispatch_cache key
++_trace_arena = (ctypes.c_uint32 * 0)()
++
++def _trace_buffer(words:int) -> int:
++  global _trace_arena
++  if len(_trace_arena) < words: _trace_arena = (ctypes.c_uint32 * max(words, 2 * len(_trace_arena)))()
++  ctypes.memset(_trace_arena, 0, words * 4)
++  return ctypes.addressof(_trace_arena)
+ 
+ def run_asm(lib: int, lib_sz: int, gx: int, gy: int, gz: int, lx: int, ly: int, lz: int, args_ptr: int, rsrc2: int = 0x19c,
+-            scratch_size: int = 0, arch: str = "rdna3", name: str = "asm") -> int:
+-  """Execute AMD assembly program. scratch_size is private_segment_fixed_size from kernel descriptor (per-lane)."""
++            scratch_size: int = 0, arch: str = "rdna3", name: str = "asm", paths: list[list[int]|None]|None = None) -> int:
++  """Execute AMD assembly program. scratch_size is private_segment_fixed_size from kernel descriptor (per-lane).
++  If paths is a list, it is filled with the pcs every wave executed, in workgroup-major order. A wave whose path is longer than
++  SQTT_EMU_MAX_BLOCKS blocks, or than its share of SQTT_EMU_TRACE_MB, gets None."""
++  n_waves = (lx*ly*lz + _wave_size(arch) - 1) // _wave_size(arch)
++  words = max(1, min(SQTT_EMU_MAX_BLOCKS.value + 1, (SQTT_EMU_TRACE_MB.value << 18) // (gx*gy*gz * n_waves)))  # 1 word: the count only
++  trace = None if paths is None else (_trace_buffer(gx*gy*gz * n_waves * words) // 4, words)
+   with Context(DEV=DEV.target('CPU', renderer='LLVM'), NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES="",
+                CAPTURE_PROCESS_REPLAY=REPLAY_EMU.value, DEFAULT_FLOAT="float32", DEFAULT_INT="int32", TRANSCENDENTAL=1):
+     code = bytes(to_mv(lib, lib_sz))
+     dispatch = (gx, gy, gz, lx, ly, lz, rsrc2, scratch_size)
+     renderer = Device['CPU'].renderer
+-    if (key:=(code, arch, dispatch, name, type(renderer), renderer.target, *(x.value for x in to_program_config))) not in dispatch_cache:
+-      dispatch_cache[key] = to_program(lift(code, arch, dispatch, f"emu {name}"), renderer)
++    if (key:=(code, arch, dispatch, name, trace, type(renderer), renderer.target, *(x.value for x in to_program_config))) not in dispatch_cache:
++      dispatch_cache[key] = to_program(lift(code, arch, dispatch, f"emu {name}", trace=trace), renderer)
+       relift_lib = code
+       for relift_count in range(1, RELIFT.value+1):
+         try:
+@@ -2003,4 +2032,9 @@ def run_asm(lib: int, lib_sz: int, gx: int, gy: int, gz: int, lx: int, ly: int,
+   with _MXCSRContext():
+     linear = compile_linear(UOp(Ops.LINEAR, src=(prg.call(*args),)), cache=True)
+     run_linear(link_linear(linear, inputs:=[vmem_buf]), input_uops=inputs, update_stats=False)
++  if paths is not None and trace is not None:
++    blocks = get_cfg(amd_decode(code, "cdna" if arch.startswith("cdna") else arch))["blocks"]
++    for w in range(gx*gy*gz * n_waves):
++      count, rec = _trace_arena[w * words], _trace_arena[w * words + 1:(w + 1) * words]
++      paths.append([pc for b in rec[:count] for pc in blocks[b]] if count < words else None)
+   return 0
+diff --git a/test/mockgpu/amd/sqtt_model.py b/test/mockgpu/amd/sqtt_model.py
+new file mode 100644
+index 000000000..0c31bda16
+--- /dev/null
++++ b/test/mockgpu/amd/sqtt_model.py
+@@ -0,0 +1,455 @@
++"""Cycle model of the RDNA3 (gfx1100) wave scheduler, the source of the SQTT traces the mock GPU writes.
++
++The emulator (emu.py) records the instruction path every wave took. simulate() schedules those paths on a model of one
++WGP: 4 SIMDs, each issuing at most one instruction per port per cycle, oldest wave first, with a shared LDS port.
++sqtt_blob() turns the schedule into the packets tinygrad/renderer/amd/sqtt.py decodes.
++
++Scope is SRAM-only timing: SALU, VALU, LDS, s_waitcnt, s_barrier and branches. The off-chip events (instruction fetch,
++scalar and vector memory, store acknowledgement) use the fixed latencies in GFX1100. A replay (sqtt_replay.py) pins those
++events to the times a hardware capture measured, so only the on-chip rules are compared against hardware.
++
++Every latency is a field of Timing, with the capture in extra/sqtt/examples/gfx1100 it was read from.
++
++Known gaps, visible in the replay scores:
++  - VALUINST -> ALUEXEC is 9 cycles in the model, 8 to 10 on hardware with no rule found, so issues that wait on a VALU result (DS/VMEM
++    issue, s_cbranch_execz) can be a cycle or two off
++  - the LDS arbiter between the WGP's two CUs: the hardware does not serve requests in arrival order (sync capture), the model does
++  - WAVERDY, PERF, UTILCTR, REG, EVENT, SNAPSHOT and TS_WAVE_STATE packets are not generated
++  - transcendental, 64 bit float, FLAT and wide DS store timing have no capture to calibrate on
++"""
++from __future__ import annotations
++import functools, itertools
++from dataclasses import dataclass, field
++from tinygrad.renderer.amd.dsl import Inst, Reg
++from tinygrad.renderer.amd.sqtt import (InstOp, AluSrc, MemSrc, PacketType, LAYOUT_HEADER, WAVESTART, WAVEEND, INST, VALUINST, IMMEDIATE,
++                                        IMMEDIATE_MASK, ALUEXEC, VMEMEXEC, timed_packets, encode)
++
++# ═══════════════════════════════════════════════════════════════════════════════
++# LATENCIES
++# ═══════════════════════════════════════════════════════════════════════════════
++
++@dataclass(frozen=True)
++class Timing:
++  # on-chip, compared with hardware by sqtt_replay
++  valu_dep: int = 5          # s_delay_alu VALU_DEP_n: issue >= issue of the n-th last VALU + 5 (gemm v_add_f32 chain, every link +5)
++  salu_dep: int = 1          # s_delay_alu SALU_CYCLE_n: issue >= last SALU issue + 1 + n (gemm s_ashr/s_lshl_b64 +2)
++  trans_dep: int = 9         # s_delay_alu TRANS32_DEP_n. NOT CALIBRATED: no transcendental op in the captures
++  valu_exec: int = 9         # VALUINST -> ALUEXEC (gemm: 90 of 150 VALUs, the rest 8 or 10)
++  vopd_exec: int = 8         # VOPD VALUINST -> ALUEXEC (gemm: 5 of 5)
++  valu_fwd: int = 5          # ALUEXEC of a VALU -> ALUEXEC of a VALU reading its VGPR result (sync v_mov -> v_cndmask). SGPRs (the VCC
++                             # carry of v_add_co_u32 -> v_add_co_ci_u32) forward with no stall (gemm, 4 ALUEXECs in consecutive cycles)
++  mem_after_valu: int = 9    # DS/VMEM issue >= ALUEXEC of the wave's last VALU + 9 (sync ds_store/ds_load, gemm ds_store, plus/call global_store)
++  exec_after_valu: int = 9   # s_cbranch_exec*/vcc* issue >= ALUEXEC of the VALU writing EXEC/VCC + 9 (gemm v_cmpx -> s_cbranch_execz)
++  salu_exec: int = 4         # INST SALU or SMEM_RD -> ALUEXEC SALU (gemm: 136 of 180, the rest 2 or 5)
++  mem_after_salu: int = 9    # VMEM/SMEM issue >= last SALU issue + 9 (gemm s_lshl_b32 -> s_load_b64)
++  salu_after_valu_sgpr: int = 7  # SALU issue >= issue of the last VALU writing an SGPR (VCC) + 7 (gemm v_add_co_ci -> s_mov_b32, 5 waves)
++  valu_after_ds: int = 7     # VALU writing a VGPR named by a DS instruction in flight >= DS issue + 7 (gemm ds_load_b128 -> v_add_f32 v0)
++  vopd_gap: int = 2          # VOPD issue >= previous issue of the wave + 2 (gemm, 5 of 5 VOPDs)
++  not_taken: int = 3         # s_cbranch not taken -> next issue (gemm JUMP_NO -> ds_load +3)
++  imm_after_mem: int = 3     # IMMEDIATE-class issue >= DS/VMEM issue + 3 (gemm ds_load -> s_waitcnt, global_load -> s_clause)
++  lds_issue_exec: int = 3    # DS issue -> VMEMEXEC LDS when the port is free (sync, gemm)
++  lds_store: int = 30        # VMEMEXEC -> lgkmcnt decrement, stores (sync x2, gemm)
++  lds_load: int = 28         # VMEMEXEC -> lgkmcnt decrement, b32 loads (sync x2), +2 per extra dword (gemm b128 loads: 34)
++  lds_store_port: int = 2    # LDS port cycles per dword of a wave32 store (sync: stores 2 apart)
++  lds_load_port: int = 1     # LDS port cycles per wave32 load (sync b32 and gemm b128 loads 1 apart)
++  lds_return: int = 256      # LDS return path bytes per cycle shared by the WGP, a wave32 b128 load takes 2 cycles (gemm b128 loads under contention)
++  barrier: int = 14          # last s_barrier issue in the workgroup -> first issue after it (sync)
++  sgpr_data: int = 2         # lgkmcnt decrement of an SMEM load -> issue of an instruction reading its SGPRs (gemm, plus +2)
++  vgpr_data: int = 1         # lgkmcnt/vmcnt decrement of a load -> issue of an instruction reading its VGPRs (gemm +1)
++  vmem_issue_exec: int = 3   # VMEM issue -> VMEMEXEC VMEM (plus, call)
++  vmem_port: int = 2         # VMEM port cycles per op (gemm VMEMEXEC 2 apart)
++  # off-chip, pinned to measured values in a replay. These defaults are typical values from the captures, not a model of memory
++  ifetch: int = 450          # WAVESTART -> first issue (sync 416, gemm 476..554)
++  taken: int = 30            # taken branch -> next issue (call s_call 30)
++  smem: int = 900            # SMEM issue -> lgkmcnt decrement (sync 891, gemm 1345)
++  vmem: int = 800            # VMEM load issue -> vmcnt decrement (plus 786, gemm 1478)
++  store_ack: int = 325       # VMEMEXEC of the last store -> WAVEEND (plus 327, sync 325..327, gemm 323)
++  end: int = 20              # s_endpgm with no store in flight -> WAVEEND. NOT CALIBRATED
++  wave_launch: int = 16      # WAVESTART spacing between workgroups on one SE (gemm 15..18)
++
++GFX1100 = Timing()
++
++# ═══════════════════════════════════════════════════════════════════════════════
++# INSTRUCTION CLASSES
++# ═══════════════════════════════════════════════════════════════════════════════
++
++VCC, EXEC, NULL_REG = 106, 126, 124
++WAITING = 1 << 62  # barrier_until of a wave whose workgroup is still arriving
++# issue ports: one instruction per SIMD per cycle each. IMMEDIATE-class instructions have no limit, the hardware merges them into IMMEDIATE_MASK,
++# and s_endpgm emits no token
++_PORT = {"VALU": "VALU", "SALU": "SALU", "SMEM": "SMEM", "VMEM": "VMEM", "LDS": "LDS", "BRANCH": "BRANCH", "CALL": "BRANCH", "BARRIER": "BRANCH",
++         "END": "END"}
++UNLIMITED = ("IMM", "END")
++
++@dataclass(frozen=True)
++class Op:
++  kind: str                  # VALU SALU SMEM VMEM LDS WAIT IMM BARRIER BRANCH CALL DELAY END
++  packet: InstOp|str|None    # InstOp for an INST packet, "VALUINST"/"IMMEDIATE", None when the hardware emits nothing
++  cycles: int = 1            # issue cycles (VALUB_2 is 2)
++  reads: frozenset[int] = frozenset()   # register numbers: SGPR 0..255, VGPR 256+
++  writes: frozenset[int] = frozenset()
++  load: bool = False         # memory op returning data
++  dwords: int = 1            # lane data size of a memory op
++  counter: str = ""          # lgkm, vm or vs for memory ops
++  wait: tuple[int, int, int] = (63, 63, 63)  # s_waitcnt (vmcnt, lgkmcnt, vscnt)
++  nop: int = 0               # s_nop extra cycles
++  delay: int = 0             # s_delay_alu simm16
++
++  @property
++  def port(self) -> str: return _PORT.get(self.kind, "IMM")
++  @property
++  def other(self) -> InstOp|None:
++    """the INST op the hardware reports when a wave on another SIMD of the traced WGP issues this memory op"""
++    if not isinstance(self.packet, InstOp) or self.kind not in ("LDS", "VMEM"): return None
++    name, n = self.packet.name, int(self.packet.name.rsplit("_", 1)[-1]) if self.packet.name[-1].isdigit() else 1
++    group = "LDS" if name.startswith("LDS") else "FLAT" if name.startswith("FLAT") else "VMEM"
++    return next((op for op in InstOp if op.name == f"OTHER_{group}_{n}"), None)
++
++def _regs(inst:Inst, names) -> frozenset[int]:
++  out: set[int] = set()
++  for name in names:
++    if isinstance(val:=getattr(inst, name, None), Reg) and val.offset != NULL_REG:
++      out.update(range(val.offset, val.offset + max(val.sz, inst.op_regs.get(name, 1))))
++  return frozenset(out)
++
++_SHIFT64 = {"V_LSHLREV_B64", "V_LSHRREV_B64", "V_ASHRREV_I64"}
++_MAD64 = {"V_MAD_U64_U32", "V_MAD_I64_I32"}
++_TRANS = ("V_EXP_", "V_LOG_", "V_RCP_", "V_RSQ_", "V_SQRT_", "V_SIN_", "V_COS_")
++
++@functools.cache
++def _classify(inst:Inst) -> Op:
++  """packet and timing class of an RDNA3 instruction. The packet choice is checked against every instruction in the stored captures
++  (test_sqtt_model.TestClassifyMatchesHardware). VALUB_4/VALUB_16/VALUT_4, FLAT and DS stores wider than b32 never appear there"""
++  cls, name = type(inst).__name__.removesuffix("_LIT"), getattr(inst, "op_name", "").removesuffix("_E32").removesuffix("_E64")
++  if cls == "VOPD":
++    accumulate = _regs(inst, ("vdsty",)) if "FMAC" in getattr(inst, "opy").name else frozenset()
++    return Op("VALU", "VALUINST", reads=_regs(inst, ("srcx0", "vsrcx1", "srcy0", "vsrcy1")) | accumulate, writes=_regs(inst, ("vdstx", "vdsty")))
++  ops = inst.operands
++  reads, writes = _regs(inst, [n for n in ops if n not in ("vdst", "sdst", "sdata")]), _regs(inst, [n for n in ops if n in ("vdst", "sdst")])
++  if cls.startswith(("VOP", "VINTERP")):
++    if cls.startswith("VOPC"): writes |= {EXEC} if name.startswith("V_CMPX") else {VCC}
++    if name in ("V_CNDMASK_B32", "V_ADD_CO_CI_U32", "V_SUB_CO_CI_U32", "V_SUBREV_CO_CI_U32") and cls.startswith("VOP2"): reads |= {VCC}
++    if "_CO_" in name and cls.startswith("VOP2"): writes |= {VCC}
++    packet: InstOp|str = "VALUINST"
++    if cls.startswith("VINTERP"): packet = InstOp.VINTERP
++    elif name.startswith("V_CMPX"): packet = InstOp.VALU1_WR_EXEC
++    elif name in _SHIFT64: packet = InstOp.VALUB_2
++    elif name in _MAD64: packet = InstOp.VALUB_4
++    elif "_F64" in name: packet = InstOp.VALUB_16
++    elif name.startswith(_TRANS): packet = InstOp.VALUT_4
++    # VALUB_n issue for n cycles (gemm: VALUB_2 2 apart). Transcendentals are taken as 1 cycle, NOT CALIBRATED
++    cycles = int(packet.name.rsplit("_", 1)[-1]) if isinstance(packet, InstOp) and packet.name.startswith("VALUB") else 1
++    return Op("VALU", packet, cycles, reads, writes)
++  if cls == "SMEM": return Op("SMEM", InstOp.SMEM_RD, reads=reads, writes=_regs(inst, ("sdata",)), load=True, counter="lgkm")
++  if cls == "DS":
++    dwords = max(1, inst.op_regs.get("vdst" if "vdst" in ops else "data0", 1)) * (2 if "2ADDR" in name else 1)
++    if "vdst" in ops: return Op("LDS", InstOp.LDS_RD, reads=reads, writes=writes, load=True, dwords=dwords, counter="lgkm")
++    wr = 1 if name.startswith(("DS_STORE_ADDTID", "DS_APPEND", "DS_CONSUME")) else 1 + min(dwords, 4)
++    return Op("LDS", InstOp[f"LDS_WR_{wr}"], reads=reads, dwords=dwords, counter="lgkm")
++  if cls in ("GLOBAL", "FLAT", "SCRATCH"):
++    saddr = isinstance(sa:=getattr(inst, "saddr", None), Reg) and sa.offset != NULL_REG
++    if "vdst" in ops:
++      packet = InstOp.FLAT_RD_2 if cls == "FLAT" else InstOp.SGMEM_RD_1 if saddr else InstOp.SGMEM_RD_2
++      return Op("VMEM", packet, reads=reads, writes=writes, load=True, dwords=inst.op_regs["vdst"], counter="vm")
++    dwords = inst.op_regs.get("data", 1)
++    packet = InstOp[f"FLAT_WR_{2 + dwords}"] if cls == "FLAT" else InstOp[f"SGMEM_WR_{1 + dwords + (not saddr)}"]
++    return Op("VMEM", packet, reads=reads, dwords=dwords, counter="vs")
++  if cls == "SOPP":
++    simm = getattr(inst, "simm16") & 0xffff
++    if name == "S_ENDPGM": return Op("END", None)
++    if name == "S_DELAY_ALU": return Op("DELAY", None, delay=simm)
++    if name == "S_BARRIER": return Op("BARRIER", InstOp.BARRIER)
++    if name in ("S_SENDMSG", "S_SENDMSGHALT"): return Op("IMM", InstOp.MESSAGE)
++    if name.startswith(("S_BRANCH", "S_CBRANCH")):
++      return Op("BRANCH", InstOp.JUMP, reads=frozenset({VCC} if "VCC" in name else {EXEC} if "EXEC" in name else ()))
++    if name == "S_WAITCNT": return Op("WAIT", "IMMEDIATE", wait=((simm >> 10) & 0x3f, (simm >> 4) & 0x3f, 63))
++    return Op("IMM", "IMMEDIATE", nop=simm & 0xf if name == "S_NOP" else 0)
++  if cls == "SOPK" and name.startswith("S_WAITCNT_"):
++    cnt = getattr(inst, "simm16") & 0xffff
++    return Op("WAIT", "IMMEDIATE", wait=tuple(cnt if name.endswith(c) else 63 for c in ("VMCNT", "LGKMCNT", "VSCNT")))  # type: ignore[arg-type]
++  if name in ("S_CALL_B64", "S_SETPC_B64", "S_SWAPPC_B64"): return Op("CALL", InstOp.CALL, reads=reads, writes=writes)
++  if cls.startswith("SOP"): return Op("SALU", InstOp.SALU_WR_EXEC if "SAVEEXEC" in name else InstOp.SALU, reads=reads, writes=writes)
++  raise NotImplementedError(f"sqtt model: no timing for {cls} {name}")
++
++# ═══════════════════════════════════════════════════════════════════════════════
++# SCHEDULER
++# ═══════════════════════════════════════════════════════════════════════════════
++
++@dataclass
++class Wave:
++  """one wave to schedule. pins maps a path index to the cycle it must issue at, end_pin the WAVEEND cycle (replay of off-chip events)"""
++  wid: int                     # dispatch order, lower is older
++  wg: int
++  se: int
++  cu: int                      # wgp | sa << 3, as in the WAVESTART packet
++  simd: int
++  slot: int
++  start: int
++  path: list[int]|None         # executed pcs, None if the emulator did not record it
++  pins: dict[int, int] = field(default_factory=dict)
++  end_pin: int|None = None
++  # filled in by simulate
++  issue: list[int] = field(default_factory=list)       # issue cycle per path entry, -1 for s_delay_alu
++  end: int = 0
++  alu: list[tuple[int, str]] = field(default_factory=list)          # (ALUEXEC cycle, "VALU"/"SALU")
++  mem: list[tuple[int, str]] = field(default_factory=list)          # (VMEMEXEC cycle, "LDS"/"VMEM")
++  pin_late: int = 0            # pinned instructions the model wanted to issue later than the pin
++  predicted: dict[int, int] = field(default_factory=dict)  # path index -> the model's own issue cycle for a pinned instruction
++
++class _WaveState:
++  def __init__(self, w:Wave, insts:dict[int, Inst], t:Timing, wgp:_WGP|None=None):
++    self.w, self.t, self.idx, self.wgp = w, t, 0, wgp if wgp is not None else _WGP(t, [])
++    self.ops = [_classify(insts[pc]) for pc in w.path or []]
++    self.pcs, self.insts = w.path or [], insts
++    w.issue, w.alu, w.mem, w.pin_late, w.predicted = [-1] * len(self.ops), [], [], 0, {}
++    self.not_before = w.start + t.ifetch        # earliest next issue from the previous instruction
++    self.last_issue = -1 << 30
++    self.valu_issue: list[int] = []              # issue cycles of VALUs, for VALU_DEP_n
++    self.trans_issue: list[int] = []
++    self.salu_issue = self.last_mem = self.valu_sgpr_issue = -1 << 30
++    self.ds_war: dict[int, int] = {}             # VGPR -> issue of the last DS instruction naming it
++    self.valu_done = -1 << 30                    # ALUEXEC of the last VALU
++    self.reg_exec: dict[int, int] = {}           # register -> ALUEXEC of the VALU that wrote it last
++    self.reg_data: dict[int, int] = {}           # register -> cycle the data of a load is readable
++    self.pending: dict[str, list[tuple[int, frozenset[int], int]]] = {"lgkm": [], "vm": [], "vs": []}  # (decrement cycle, regs, data delay)
++    self.acks: list[int] = []
++    self.delays: dict[int, list[int]] = {}       # path index -> s_delay_alu instids that apply to it
++    self.barrier_until: int|None = None          # None: not waiting on a barrier, inf while the workgroup arrives
++    self.done = w.path is None or not self.ops
++    self._skip_delays()
++
++  def _skip_delays(self):
++    while self.idx < len(self.ops) and self.ops[self.idx].kind == "DELAY":
++      d = self.ops[self.idx].delay
++      # instid0 applies to the next instruction, instid1 to the one InstSkip later (skip 0 means the same one)
++      self.delays.setdefault(self.idx + 1, []).append(d & 0xf)
++      if (d >> 7) & 0xf: self.delays.setdefault(self.idx + 1 + ((d >> 4) & 0x7), []).append((d >> 7) & 0xf)
++      self.idx += 1
++
++  @property
++  def op(self) -> Op: return self.ops[self.idx]
++
++  def earliest(self) -> int:
++    """earliest cycle the next instruction can issue, ignoring port conflicts"""
++    if (pin:=self.w.pins.get(self.idx)) is not None: return pin
++    op, t, e = self.op, self.t, max(self.not_before, self.barrier_until or 0)
++    for d in self.delays.get(self.idx, []):
++      if 1 <= d <= 4 and len(self.valu_issue) >= d: e = max(e, self.valu_issue[-d] + t.valu_dep)
++      elif 5 <= d <= 7 and len(self.trans_issue) >= d - 4: e = max(e, self.trans_issue[-(d - 4)] + t.trans_dep)
++      elif d == 8 and self.valu_issue: e = max(e, self.valu_issue[-1] + 2)  # FMA_ACCUM_CYCLE_1, NOT CALIBRATED
++      elif 9 <= d <= 11: e = max(e, self.salu_issue + t.salu_dep + d - 8)
++    if op.kind in ("LDS", "VMEM"): e = max(e, self.valu_done + t.mem_after_valu)
++    if op.kind == "SALU": e = max(e, self.valu_sgpr_issue + t.salu_after_valu_sgpr)
++    if op.kind == "VALU":
++      e = max([e] + [self.ds_war[r] + t.valu_after_ds for r in op.writes if r in self.ds_war])
++      if op.packet == "VALUINST" and type(self.insts[self.pcs[self.idx]]).__name__ == "VOPD": e = max(e, self.last_issue + t.vopd_gap)
++    if op.kind in ("VMEM", "SMEM"): e = max(e, self.salu_issue + t.mem_after_salu)
++    if op.kind == "BRANCH" and op.reads: e = max(e, max((self.reg_exec.get(r, -1 << 30) for r in op.reads)) + t.exec_after_valu)
++    if op.port == "IMM": e = max(e, self.last_mem + t.imm_after_mem)
++    if op.port not in UNLIMITED: e = max(e, self.wgp.port_free.get((self.w.simd, op.port), 0))
++    if op.kind == "WAIT":
++      for cnt, limit in zip(("vm", "lgkm", "vs"), op.wait):
++        if len(p:=sorted(x[0] for x in self.pending[cnt])) > limit: e = max(e, p[len(p) - limit - 1])
++    return max([e] + [self.reg_data[r] for r in op.reads if r in self.reg_data])
++
++  def issue(self, now:int, wgp:_WGP):
++    op, t, w = self.op, self.t, self.w
++    if (pin:=w.pins.get(self.idx)) is not None:
++      w.predicted[self.idx] = model = self._model_earliest()
++      w.pin_late += model > pin
++    if op.kind == "WAIT" and pin is not None:
++      # a replayed wait on memory: the ops it waited for finished no later than the measured release
++      for cnt, limit in zip(("vm", "lgkm", "vs"), op.wait):
++        for x in sorted(self.pending[cnt])[:max(0, len(self.pending[cnt]) - limit)]:
++          self.pending[cnt][self.pending[cnt].index(x)] = (now, x[1], x[2])
++          self.reg_data.update({r: now + x[2] for r in x[1]})
++    w.issue[self.idx], self.not_before, self.barrier_until, self.last_issue = now, now + op.cycles + op.nop, None, now
++    if op.port not in UNLIMITED: wgp.port_free[(w.simd, op.port)] = now + op.cycles
++    if op.kind == "END": return self._finish(now)
++    for cnt in self.pending: self.pending[cnt] = [x for x in self.pending[cnt] if x[0] > now]
++    if op.kind == "VALU":
++      start = max([now + (t.vopd_exec if type(self.insts[self.pcs[self.idx]]).__name__ == "VOPD" else t.valu_exec) + op.cycles - 1,
++                   wgp.valu_free[w.simd]] + [self.reg_exec[r] + (t.valu_fwd if r >= 256 else 1) for r in op.reads if r in self.reg_exec])
++      wgp.valu_free[w.simd] = start + op.cycles
++      self.valu_done = start
++      self.reg_exec.update({r: start for r in op.writes})
++      self.valu_issue.append(now)
++      if any(r < 256 for r in op.writes): self.valu_sgpr_issue = now
++      if op.packet is InstOp.VALUT_4: self.trans_issue.append(now)
++      w.alu.append((start, "VALU"))
++    elif op.kind == "SALU":
++      self.salu_issue = now
++      w.alu.append((now + t.salu_exec, "SALU"))
++    elif op.kind == "SMEM":
++      w.alu.append((now + t.salu_exec, "SALU"))
++      done = now + t.smem
++      self.pending["lgkm"].append((done, op.writes, t.sgpr_data))
++      self.reg_data.update({r: done + t.sgpr_data for r in op.writes})
++    elif op.kind == "LDS":
++      start = max(now + t.lds_issue_exec, wgp.lds_free)
++      wgp.lds_free = start + (t.lds_load_port if op.load else t.lds_store_port * op.dwords)
++      done = start + (t.lds_load + 2 * (op.dwords - 1) if op.load else t.lds_store)
++      if op.load: wgp.lds_ret_free = done = max(done, wgp.lds_ret_free + -(-op.dwords * 4 * 32 // t.lds_return))
++      self.pending["lgkm"].append((done, op.writes, t.vgpr_data))
++      self.reg_data.update({r: done + t.vgpr_data for r in op.writes})
++      self.ds_war.update({r: now for r in _regs(self.insts[self.pcs[self.idx]], ("addr", "data0", "data1"))})
++      self.last_mem = now
++      w.mem.append((start, "LDS"))
++    elif op.kind == "VMEM":
++      start = max(now + t.vmem_issue_exec, wgp.vmem_free)
++      wgp.vmem_free = start + t.vmem_port
++      if op.load:
++        done = now + t.vmem
++        self.pending["vm"].append((done, op.writes, t.vgpr_data))
++        self.reg_data.update({r: done + t.vgpr_data for r in op.writes})
++      else:
++        self.pending["vs"].append((start + t.store_ack, frozenset(), 0))
++        self.acks.append(start + t.store_ack)
++      w.mem.append((start, "VMEM"))
++      self.last_mem = now
++    elif op.kind == "BARRIER":
++      self.barrier_until = WAITING
++      wgp.arrive(self, now)
++    elif op.kind in ("BRANCH", "CALL"):
++      taken = self.idx + 1 < len(self.pcs) and self.pcs[self.idx + 1] != self.pcs[self.idx] + self.insts[self.pcs[self.idx]].size()
++      self.not_before = now + (t.taken if taken or op.kind == "CALL" else t.not_taken)
++    self.idx += 1
++    self._skip_delays()
++    if self.idx >= len(self.ops): self._finish(self.not_before)  # a path that stops without s_endpgm
++
++  def _model_earliest(self) -> int:
++    pins, self.w.pins = self.w.pins, {}
++    try: return self.earliest()
++    finally: self.w.pins = pins
++
++  def _finish(self, now:int):
++    """s_endpgm issued at now: the wave ends once its stores are acknowledged"""
++    self.done = True
++    self.w.end = self.w.end_pin if self.w.end_pin is not None else max([now + self.t.end] + self.acks)
++
++class _WGP:
++  """shared state of one WGP: the 4 SIMDs' VALU pipelines, the LDS and VMEM ports and the workgroup barriers"""
++  def __init__(self, t:Timing, waves:list[_WaveState]):
++    self.t, self.valu_free, self.lds_free, self.vmem_free, self.lds_ret_free = t, [0] * 4, 0, 0, 0
++    self.port_free: dict[tuple[int, str], int] = {}  # (simd, port) -> first free cycle, for ops issuing over several cycles
++    self.group: dict[int, list[_WaveState]] = {}
++    self.arrived: dict[int, list[int]] = {}
++    self.add(waves)
++  def add(self, waves:list[_WaveState]):
++    for s in waves: self.group.setdefault(s.w.wg, []).append(s)
++  def arrive(self, s:_WaveState, now:int):
++    (arr:=self.arrived.setdefault(s.w.wg, [])).append(now)
++    if len(arr) == len(members:=[m for m in self.group[s.w.wg] if not m.done or m is s]):
++      for m in members: m.barrier_until = max(arr) + self.t.barrier
++      self.arrived[s.w.wg] = []
++
++def simulate(insts:dict[int, Inst], waves:list[Wave], t:Timing=GFX1100) -> list[Wave]:
++  """schedule every wave, filling in issue, end, alu and mem. Waves on different WGPs don't interact.
++  A wave whose (simd, slot) is still taken by an older wave starts the cycle after that wave's WAVEEND"""
++  for _, group in itertools.groupby(sorted(waves, key=lambda w: (w.se, w.cu, w.wid)), key=lambda w: (w.se, w.cu)):
++    wgp = _WGP(t, [])
++    states = [_WaveState(w, insts, t, wgp) for w in group]
++    wgp.add(states)
++    queued: dict[tuple[int, int], list[_WaveState]] = {}
++    for s in states: queued.setdefault((s.w.simd, s.w.slot), []).append(s)
++    live: list[_WaveState] = []
++    def launch(s:_WaveState, after:int):
++      if after >= s.w.start: s.w.start, s.not_before = after + 1, after + 1 + t.ifetch
++      if s.done: retire(s, s.w.end_pin if s.w.end_pin is not None else s.w.start + t.ifetch + t.end)
++      else: live.append(s)
++    def retire(s:_WaveState, end:int):
++      s.w.end = end
++      if (nxt:=queued[(s.w.simd, s.w.slot)]): launch(nxt.pop(0), end)
++    for q in queued.values(): launch(q.pop(0), -1 << 30)
++    now = min((s.earliest() for s in live), default=0)
++    while live:
++      issued = False
++      for simd in range(4):
++        used: set[str] = set()
++        for s in sorted((s for s in live if s.w.simd == simd and not s.done), key=lambda s: s.w.wid):
++          if s.earliest() > now or ((port:=s.op.port) not in UNLIMITED and port in used): continue
++          s.issue(now, wgp)
++          used.add(port)
++          issued = True
++          if s.done: retire(s, s.w.end)
++      live = [s for s in live if not s.done]
++      if not issued and live and (nxt:=min(s.earliest() for s in live)) >= WAITING:
++        raise RuntimeError(f"sqtt model: workgroup {live[0].w.wg} waits on a barrier that its other waves never reach")
++      now = now + 1 if issued or not live else max(now + 1, nxt)
++  return waves
++
++# ═══════════════════════════════════════════════════════════════════════════════
++# DISPATCH
++# ═══════════════════════════════════════════════════════════════════════════════
++
++CUS = (0, 1, 2, 3, 8, 9, 10, 11)  # WGP ids of one gfx1100 shader engine as WAVESTART reports them: wgp | sa << 3
++SLOTS = 16                        # waves per SIMD
++
++def dispatch(paths:list[list[int]|None], n_waves:int, n_se:int, start:int, first_se:int=0, cu_masks:dict[int, int]|None=None,
++             t:Timing=GFX1100) -> list[Wave]:
++  """place the waves of a dispatch, paths in workgroup-major order: workgroups go round robin over the shader engines starting at first_se,
++  then over the WGPs of a shader engine. The waves of a workgroup alternate between the WGP's two CUs (SIMD 0 and 2, as the sync capture
++  shows), the next workgroup on the WGP uses SIMD 1 and 3. cu_masks[se] is COMPUTE_STATIC_THREAD_MGMT_SE<se>: 16 CU bits per shader array"""
++  def wgps(se:int) -> list[int]:
++    mask = (cu_masks or {}).get(se, 0xffffffff)
++    return [cu for cu in CUS if (mask >> (16 * (cu >> 3) + 2 * (cu & 7))) & 3]
++  ses = [se for se in ((first_se + i) % n_se for i in range(n_se)) if wgps(se)]
++  if not ses: raise RuntimeError("sqtt model: every CU is masked off")
++  waves: list[Wave] = []
++  per_se, per_wgp, per_simd = [0] * n_se, dict[tuple[int, int], int](), dict[tuple[int, int, int], int]()
++  for wg in range(len(paths) // n_waves):
++    se = ses[wg % len(ses)]
++    cu = wgps(se)[per_se[se] % len(wgps(se))]
++    k, per_se[se], per_wgp[(se, cu)] = per_se[se], per_se[se] + 1, per_wgp.get((se, cu), -1) + 1
++    for j in range(n_waves):
++      simd = 2 * (j % 2) + per_wgp[(se, cu)] % 2
++      slot = per_simd.get((se, cu, simd), 0)
++      per_simd[(se, cu, simd)] = slot + 1
++      waves.append(Wave(len(waves), wg, se, cu, simd, slot % SLOTS, start + k * t.wave_launch + j, paths[wg * n_waves + j]))
++  return waves
++
++# ═══════════════════════════════════════════════════════════════════════════════
++# SQTT OUTPUT
++# ═══════════════════════════════════════════════════════════════════════════════
++
++# packets in one cycle are written in this order
++_ORDER = {WAVESTART: 0, IMMEDIATE: 1, IMMEDIATE_MASK: 1, VALUINST: 1, INST: 1, ALUEXEC: 2, VMEMEXEC: 3, WAVEEND: 4}
++
++Dispatch = tuple[dict[int, Inst], list[Wave]]  # (program by pc, simulated waves)
++
++def sqtt_packets(dispatches:list[Dispatch], se:int, simd:int=0, itrace:bool=True) -> list[PacketType]:
++  """the SQTT packets shader engine se writes for simulated dispatches. Wave tokens come from every WGP, instruction tokens from one SIMD of
++  WGP 0 when itrace is set, plus OTHER_ INST tokens for the memory instructions of its other SIMDs"""
++  ev: list[tuple[int, int, int, type[PacketType], dict]] = []
++  def add(time:int, cls:type[PacketType], **fields): ev.append((time, _ORDER[cls], len(ev), cls, fields))
++  imm: dict[int, int] = {}
++  alu: dict[int, set[str]] = {}
++  for insts, waves in dispatches:
++    for w in (w for w in waves if w.se == se):
++      add(w.start, WAVESTART, sa=w.cu >> 3, wgp=w.cu & 7, simd=w.simd, wave=w.slot)
++      add(w.end, WAVEEND, sa=w.cu >> 3, wgp=w.cu & 7, simd=w.simd, wave=w.slot)
++      if not itrace or w.cu != 0: continue
++      path = w.path or []
++      for i, (pc, t) in enumerate(zip(path, w.issue)):
++        if t < 0 or (op:=_classify(insts[pc])).packet is None: continue
++        if w.simd != simd:
++          if (other:=op.other) is not None: add(t, INST, wave=w.slot, op=other)
++        elif op.packet == "IMMEDIATE": imm[t] = imm.get(t, 0) | (1 << w.slot)
++        elif op.packet == "VALUINST": add(t, VALUINST, wave=w.slot)
++        elif isinstance(op.packet, InstOp):
++          taken = i + 1 < len(path) and path[i + 1] != pc + insts[pc].size()
++          add(t, INST, wave=w.slot, op=InstOp.JUMP_NO if op.packet is InstOp.JUMP and not taken else op.packet)
++      if w.simd == simd:
++        for t, unit in w.alu: alu.setdefault(t, set()).add(unit)
++      for t, unit in w.mem: add(t, VMEMEXEC, src=MemSrc[unit if w.simd == simd else f"{unit}_ALT"])
++  for t, mask in imm.items():
++    if mask & (mask - 1): add(t, IMMEDIATE_MASK, mask=mask)
++    else: add(t, IMMEDIATE, wave=mask.bit_length() - 1)
++  for t, units in alu.items(): add(t, ALUEXEC, src=AluSrc.VALU_SALU if len(units) == 2 else AluSrc[next(iter(units))])
++  ev.sort(key=lambda e: e[:3])
++  # the LAYOUT_HEADER of every stored gfx1100 capture, with the traced SIMD
++  header = LAYOUT_HEADER.from_raw(0x68900191 | (simd << 13))
++  return [header] + timed_packets((t, cls, f) for t, _, _, cls, f in ev)
++
++def sqtt_blob(dispatches:list[Dispatch], se:int, simd:int=0, itrace:bool=True) -> bytes:
++  return encode(sqtt_packets(dispatches, se, simd, itrace))
+diff --git a/test/mockgpu/amd/sqtt_replay.py b/test/mockgpu/amd/sqtt_replay.py
+new file mode 100644
+index 000000000..c3b648da8
+--- /dev/null
++++ b/test/mockgpu/amd/sqtt_replay.py
+@@ -0,0 +1,154 @@
++"""Replay a stored gfx1100 SQTT capture through the timing model and compare instruction timestamps with the hardware.
++
++Measurement boundary ("SRAM-only"): the model receives the capture's off-chip events as pins
++  - WAVESTART and WAVEEND of every wave on the traced WGP
++  - the first instruction of every wave (instruction fetch)
++  - every s_waitcnt that waits on scalar or vector memory, and the instruction after a taken branch
++and predicts every other instruction issue. Only the predicted instructions of the traced SIMD are scored.
++
++usage: python3 -m test.mockgpu.amd.sqtt_replay extra/sqtt/examples/gfx1100/profile_sync_run_0.pkl [...]
++"""
++from __future__ import annotations
++import pickle, sys
++from dataclasses import dataclass, field
++from tinygrad.renderer.amd.dsl import Inst
++from tinygrad.renderer.amd.sqtt import decode, map_insts, LAYOUT_HEADER, WAVESTART, WAVEEND
++from tinygrad.viz.serve import amd_decode, get_arch, get_elf_section
++from test.mockgpu.amd.sqtt_model import Wave, Timing, GFX1100, simulate, _classify
++
++@dataclass
++class Score:
++  name: str
++  scored: int = 0
++  exact: int = 0
++  within1: int = 0
++  max_err: int = 0
++  pinned: int = 0
++  pin_late: int = 0
++  misses: list[tuple[int, int, str, int, int]] = field(default_factory=list)  # (slot, pc, inst, hardware, model)
++  # one step ahead: every traced instruction pinned to hardware, the model predicts each issue from the true state before it
++  step_scored: int = 0
++  step_exact: int = 0
++  step_within1: int = 0
++  step_misses: list[tuple[int, int, str, int, int]] = field(default_factory=list)
++  def __str__(self) -> str:
++    pct = lambda n: f"{100 * n / self.scored:5.1f}%" if self.scored else "  n/a"  # noqa: E731
++    spct = lambda n: f"{100 * n / self.step_scored:5.1f}%" if self.step_scored else "  n/a"  # noqa: E731
++    return (f"{self.name:30} free-running: {self.scored:4} scored, exact {pct(self.exact)}, |err|<=1 {pct(self.within1)}, max |err| {self.max_err:3}"
++            f" | one step ahead: exact {spct(self.step_exact)}, |err|<=1 {spct(self.step_within1)} | {self.pinned} pinned off-chip events")
++
++def program(lib:bytes) -> tuple[dict[int, Inst], int]:
++  text = get_elf_section(lib, ".text")
++  insts = amd_decode(text.content, get_arch("gfx1100"), text.header.sh_addr)
++  return insts, text.header.sh_addr
++
++def _full_path(insts:dict[int, Inst], mapped:list[int]) -> list[int]:
++  """the dynamic path including the instructions without packets (s_delay_alu, s_endpgm) between the mapped pcs"""
++  path: list[int] = []
++  pc = next(iter(insts))
++  for target in mapped:
++    while pc != target and pc in insts and insts[pc].op_name == "S_DELAY_ALU":
++      path.append(pc)
++      pc += insts[pc].size()
++    path.append(pc:=target)
++    pc += insts[pc].size()
++  while pc in insts:
++    path.append(pc)
++    if insts[pc].op_name == "S_ENDPGM": break
++    pc += insts[pc].size()
++  return path
++
++def _offchip(insts:dict[int, Inst], path:list[int]) -> set[int]:
++  """path indices whose issue depends on an off-chip event: s_waitcnt waiting on SMEM/VMEM, the instruction after a taken branch"""
++  out: set[int] = set()
++  pending: dict[str, list[bool]] = {"lgkm": [], "vm": [], "vs": []}  # in flight per counter, True for an off-chip op
++  for i, pc in enumerate(path):
++    op = _classify(insts[pc])
++    if op.kind == "WAIT":
++      for cnt, limit in zip(("vm", "lgkm", "vs"), op.wait):
++        if len(pending[cnt]) > limit:
++          waited, pending[cnt] = pending[cnt][:len(pending[cnt]) - limit], pending[cnt][len(pending[cnt]) - limit:]
++          if any(waited): out.add(i)
++    elif op.counter: pending[op.counter].append(op.kind != "LDS")
++    if op.kind in ("BRANCH", "CALL") and i + 1 < len(path) and path[i + 1] != pc + insts[pc].size(): out.add(i + 1)
++  return out
++
++def replay(name:str, blob:bytes, lib:bytes, t:Timing=GFX1100) -> Score:
++  score = _replay(name, blob, lib, t, step=False)
++  step = _replay(name, blob, lib, t, step=True)
++  score.step_scored, score.step_exact, score.step_within1, score.step_misses = step.scored, step.exact, step.within1, step.misses
++  return score
++
++def _replay(name:str, blob:bytes, lib:bytes, t:Timing, step:bool) -> Score:
++  insts, base = program(lib)
++  pk = list(decode(blob))
++  traced = next(p.simd for p in pk if isinstance(p, LAYOUT_HEADER))
++  # waves on the traced WGP, from their start/end tokens
++  open_: dict[tuple[int, int], int] = {}
++  spans: list[tuple[int, int, int, int]] = []  # (simd, slot, start, end)
++  for p in pk:
++    if isinstance(p, WAVESTART) and p.cu == 0: open_[(p.simd, p.wave)] = p._time
++    elif isinstance(p, WAVEEND) and p.cu == 0 and (k:=(p.simd, p.wave)) in open_: spans.append((*k, open_.pop(k), p._time))
++  spans.sort(key=lambda s: s[2])
++  # hardware issue times of the traced SIMD, split into waves by the slot's [start, end]
++  hw: dict[int, list[tuple[int, int]]] = {}  # span index -> [(pc, time)]
++  for p, info in map_insts(blob, lib, "gfx1100"):
++    if info is None: continue
++    span = next(i for i, (simd, slot, st, en) in enumerate(spans) if simd == traced and slot == info.wave and st <= p._time <= en)
++    hw.setdefault(span, []).append((info.pc - base, p._time))
++  rel = {pc - base: inst for pc, inst in insts.items()}
++  waves: list[Wave] = []
++  score = Score(name)
++  if not hw: return score  # no instruction token on the traced SIMD (an s_endpgm-only kernel), nothing to compare
++  ref = next(iter(hw.values()))
++  for i, (simd, slot, start, end) in enumerate(spans):
++    times = hw.get(i, ref)
++    path = _full_path(rel, [pc for pc, _ in times])
++    # same workgroup when the waves started in consecutive cycles (sync: 4 waves 1 cycle apart, gemm: 1 wave per workgroup)
++    wg = waves[-1].wg if waves and start - waves[-1].start <= 2 else i
++    w = Wave(i, wg, 0, 0, simd, slot, start, path, end_pin=end)
++    issued = [j for j, pc in enumerate(path) if _classify(rel[pc]).packet is not None]
++    pin_idx = {issued[0]} | _offchip(rel, path)
++    offchip = {j for j in pin_idx if j in issued}
++    if i in hw: w.pins = {j: times[issued.index(j)][1] for j in (issued if step else offchip)}
++    else:  # a wave on another SIMD: shift the pins of the traced wave that started closest to it
++      j = min(hw, key=lambda k: abs(spans[k][2] - start))
++      w.pins = {k: v - spans[j][2] + start for k, v in waves[j].pins.items()} if j < len(waves) else {}
++    waves.append(w)
++  # waves of untraced SIMDs that started before their reference got their pins above, the rest need a second pass
++  for i, w in enumerate(waves):
++    if i not in hw and not w.pins:
++      j = min(hw, key=lambda k: abs(spans[k][2] - w.start))
++      w.pins = {k: v - waves[j].start + w.start for k, v in waves[j].pins.items()}
++  simulate(rel, waves, t)
++  for i, w in enumerate(waves):
++    if i not in hw: continue
++    issued = [j for j, pc in enumerate(w.path or []) if _classify(rel[pc]).packet is not None]
++    offchip = {issued[0]} | _offchip(rel, w.path or [])
++    score.pinned += len(offchip & set(issued))
++    score.pin_late += w.pin_late
++    for j, (pc, ht) in zip(issued, hw[i]):
++      if j in offchip: continue
++      err = (w.predicted[j] if step else w.issue[j]) - ht
++      score.scored += 1
++      score.exact += err == 0
++      score.within1 += abs(err) <= 1
++      score.max_err = max(score.max_err, abs(err))
++      if err: score.misses.append((w.slot, pc, str(rel[pc])[:48], ht, ht + err))
++  return score
++
++def replay_file(path:str, t:Timing=GFX1100) -> list[Score]:
++  with open(path, "rb") as f: data = pickle.load(f)
++  libs = {e.tag: e.lib for e in data if type(e).__name__ == "ProfileProgramEvent"}
++  out = []
++  for e in data:
++    if type(e).__name__ != "ProfileSQTTEvent" or not e.itrace: continue
++    if not any(isinstance(p, WAVESTART) and p.cu == 0 for p in decode(e.blob)): continue
++    out.append(replay(f"{path.rsplit('/', 1)[-1]} se{e.se}", e.blob, libs[e.kern], t))
++  return out
++
++if __name__ == "__main__":
++  for path in sys.argv[1:]:
++    for s in replay_file(path):
++      print(s)
++      for m in s.step_misses[:40]: print(f"    one step: slot {m[0]} {m[1]:#06x} {m[2]:48} hw {m[3]} model {m[4]} ({m[4] - m[3]:+d})")
+diff --git a/tinygrad/renderer/amd/sqtt.py b/tinygrad/renderer/amd/sqtt.py
+index dee25cb24..561136541 100644
+--- a/tinygrad/renderer/amd/sqtt.py
++++ b/tinygrad/renderer/amd/sqtt.py
+@@ -5,7 +5,7 @@ The format is nibble-based with variable-width packets determined by a state mac
+ Uses BitField infrastructure from dsl.py, similar to GPU instruction encoding.
+ """
+ from dataclasses import dataclass
+-from typing import Iterator, ClassVar
++from typing import Iterable, Iterator, ClassVar
+ from enum import Enum
+ from tinygrad.helpers import getenv, colored
+ from tinygrad.renderer.amd.dsl import BitField, FixedBitField, Inst, bits
+@@ -651,6 +651,43 @@ def decode(data: bytes) -> Iterator[PacketType]:
+     else: yield pkt
+   yield from packets_since_reset
+ 
++# ═══════════════════════════════════════════════════════════════════════════════
++# ENCODER
++# ═══════════════════════════════════════════════════════════════════════════════
++
++def make_packet(cls:type[PacketType], time:int=0, **fields) -> PacketType:
++  """Build a packet from field values. The encoding bits are filled in, unset fields are 0."""
++  raw = cls.encoding.set(0)
++  for name, val in fields.items():
++    if name == "encoding" or (field:=cls._fields.get(name)) is None: raise TypeError(f"{cls.__name__} has no field {name!r}")
++    raw = field.set(raw, val)
++  return cls.from_raw(raw, time)
++
++def encode(packets:Iterable[PacketType]) -> bytes:
++  """Pack packets into a raw SQTT stream, the inverse of decode. Each packet takes its own size in nibbles, low nibble first.
++  The stream ends with NOP nibbles: at least 16 so decode reaches the last packet, then up to a 32 byte boundary like the hardware buffer."""
++  nibbles = bytearray()
++  for p in packets: nibbles += bytes((p._raw >> (4 * i)) & 0xF for i in range(p._size_nibbles))
++  nibbles += bytes(16 + (len(nibbles) & 1))
++  out = bytes(nibbles[i] | (nibbles[i + 1] << 4) for i in range(0, len(nibbles), 2))
++  return out + bytes(-len(out) % 32)
++
++def timed_packets(events:Iterable[tuple[int, type[PacketType], dict]]) -> list[PacketType]:
++  """Turn (absolute time, packet class, fields) events, sorted by time, into packets with delta fields.
++  A gap too wide for the packet's own delta field is carried by a TS_DELTA_SHORT or TS_DELTA_OR_MARK packet in front of it."""
++  out:list[PacketType] = []
++  now = 0
++  for t, cls, fields in events:
++    if (gap:=t - now) < 0: raise ValueError(f"events must be sorted by time, got {t} after {now}")
++    delta = cls._fields.get("delta")
++    if gap > (dmax:=delta.mask if delta is not None else 0):
++      if 4 <= gap <= TS_DELTA_SHORT.delta.mask + 4: out.append(make_packet(TS_DELTA_SHORT, now + gap, delta=gap - 4))
++      else: out.append(make_packet(TS_DELTA_OR_MARK, now + gap, delta=gap))
++      gap = 0
++    out.append(make_packet(cls, t, **fields, **({"delta": gap} if dmax else {})))
++    now = t
++  return out
++
+ # ═══════════════════════════════════════════════════════════════════════════════
+ # MAPPER
+ # ═══════════════════════════════════════════════════════════════════════════════
