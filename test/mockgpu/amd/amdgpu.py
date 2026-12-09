@@ -25,6 +25,11 @@ regSQ_THREAD_TRACE_STATUS = 0x39f4 + amd_gpu.GC_BASE__INST0_SEG1
 regCP_PERFMON_CNTL = 0x3808 + amd_gpu.GC_BASE__INST0_SEG1
 regCPG_PERFCOUNTER1_LO = 0x3000 + amd_gpu.GC_BASE__INST0_SEG1
 regGUS_PERFCOUNTER_HI = 0x3643 + amd_gpu.GC_BASE__INST0_SEG1
+regCOMPUTE_THREAD_TRACE_ENABLE = 0x1bbe + amd_gpu.GC_BASE__INST0_SEG0
+regCOMPUTE_STATIC_THREAD_MGMT_SE = [x + amd_gpu.GC_BASE__INST0_SEG0 for x in (0x1bb6, 0x1bb7, 0x1bb9, 0x1bba, 0x1bcb, 0x1bcc, 0x1bcd, 0x1bce)]
+regSQ_THREAD_TRACE_MASK = 0x39ed + amd_gpu.GC_BASE__INST0_SEG1
+regSQ_THREAD_TRACE_TOKEN_MASK = 0x39ee + amd_gpu.GC_BASE__INST0_SEG1
+SQ_TT_TOKEN_EXCLUDE_ITRACE = (1 << 2) | (1 << 8)  # VALUINST and INST
 
 # RDNA 4
 regSQ_THREAD_TRACE_BUF0_BASE_LO = 0x39e7 + amd_gpu.GC_BASE__INST0_SEG1
@@ -209,9 +214,11 @@ class PM4Executor(AMDQueue):
 
     assert 0 < self.kernel_text_size <= prg_sz, "Invalid prg ptr or text size"
     from test.mockgpu.amd.emu import run_asm
+    paths: list[list[int]|None]|None = [] if self.gpu.thread_trace_enabled else None
     err = run_asm(prg_addr, self.kernel_text_size, gl[0], gl[1], gl[2], lc[0], lc[1], lc[2], args_addr,
-                  rsrc2, scratch_size, self.gpu.arch, self.kernel_name)
+                  rsrc2, scratch_size, self.gpu.arch, self.kernel_name, paths=paths)
     if err != 0: raise RuntimeError("remu does not support the new instruction introduced in this kernel")
+    if paths is not None: self.gpu.sqtt_dispatch(bytes(to_mv(prg_addr, self.kernel_text_size)), (lc[0]*lc[1]*lc[2] + 31) // 32, paths)
 
   def _exec_indirect_buffer(self, n):
     addr_lo = self._next_dword()
@@ -237,9 +244,11 @@ class PM4Executor(AMDQueue):
             buf_addr = ((self.gpu.regs[regSQ_THREAD_TRACE_BUF0_SIZE]&0xf)<<32|self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE])<<12
           else:
             buf_addr = ((self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE_HI])<<32|self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE_LO])<<12
-          wptr_val = ((buf_addr if MOCKGPU_ARCH == "rdna3" else 0) // 32) & 0x1FFFFFFF
+          written = self.gpu.sqtt_write(se, buf_addr, (self.gpu.regs[regSQ_THREAD_TRACE_BUF0_SIZE] >> 8 & 0x3fffff) << 12)
+          wptr_val = (((buf_addr if MOCKGPU_ARCH == "rdna3" else 0) + written) // 32) & 0x1FFFFFFF
           self.gpu.regs[regSQ_THREAD_TRACE_WPTR] = wptr_val
         self.gpu.regs.grbm_index = old_idx
+        self.gpu.sqtt_pending.clear()
       case _: pass # NOTE: for now most events aren't emulated
 
 class SDMAExecutor(AMDQueue):
@@ -341,6 +350,41 @@ class AMDGPU(VirtGPU):
     self.mapped_ranges = set()
     self.queues = []
     self.arch = MOCKGPU_ARCH
+    # SQTT: dispatches simulated since the last THREAD_TRACE_FINISH, the trace clock, the shader engine the next workgroup goes to
+    self.sqtt_pending: list = []
+    self.sqtt_clock, self.sqtt_next_se = 0, 1
+
+  @property
+  def thread_trace_enabled(self) -> bool:
+    if self.arch != "rdna3": return False  # the timing model is gfx1100 only
+    try: return bool(self.regs[regCOMPUTE_THREAD_TRACE_ENABLE] & 1)
+    except KeyError: return False
+
+  def _reg(self, addr:int, se:int, default:int) -> int: return self.regs.regs.get((addr, se), default)
+
+  def sqtt_dispatch(self, code:bytes, n_waves:int, paths:list[list[int]|None]):
+    """schedule a traced dispatch on the timing model, its packets are written at the next THREAD_TRACE_FINISH"""
+    from test.mockgpu.amd.sqtt_model import dispatch, simulate
+    from tinygrad.viz.serve import amd_decode
+    if (dropped:=sum(p is None for p in paths)):
+      print(f"mockgpu: SQTT has no instruction timing for {dropped} waves, their paths are over SQTT_EMU_MAX_BLOCKS or SQTT_EMU_TRACE_MB")
+    masks = {se: self._reg(reg, 0, 0xffffffff) for se, reg in enumerate(regCOMPUTE_STATIC_THREAD_MGMT_SE[:self.regs.n_se])}
+    # the first waves start 1000 cycles after the previous dispatch ended, the gap between kernels is not modeled
+    waves = dispatch(paths, n_waves, self.regs.n_se, self.sqtt_clock + 1000, self.sqtt_next_se, masks)
+    simulate(insts:=amd_decode(code, "rdna3"), waves)
+    self.sqtt_pending.append((insts, waves))
+    self.sqtt_clock = max(w.end for w in waves) if waves else self.sqtt_clock
+    self.sqtt_next_se = (waves[-1].se + 1) % self.regs.n_se if waves else self.sqtt_next_se
+
+  def sqtt_write(self, se:int, buf_addr:int, size:int) -> int:
+    """write the trace of shader engine se to its buffer, return the bytes written. Like the hardware, a full buffer keeps its last 32 bytes"""
+    if not self.sqtt_pending: return 0
+    from test.mockgpu.amd.sqtt_model import sqtt_blob
+    itrace = not self._reg(regSQ_THREAD_TRACE_TOKEN_MASK, se, 0) & SQ_TT_TOKEN_EXCLUDE_ITRACE
+    blob = sqtt_blob(self.sqtt_pending, se, self._reg(regSQ_THREAD_TRACE_MASK, se, 0) & 3, itrace)
+    if len(blob) > size - 32: blob = blob[:max(0, size - 32)]
+    ctypes.memmove(self.translate_addr(buf_addr), blob, len(blob))
+    return len(blob)
 
   def translate_addr(self, addr:int) -> int: return addr
   def map_range(self, vaddr, size): self.mapped_ranges.add((vaddr, size))

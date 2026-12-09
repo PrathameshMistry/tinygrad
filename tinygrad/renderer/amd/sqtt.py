@@ -5,7 +5,7 @@ The format is nibble-based with variable-width packets determined by a state mac
 Uses BitField infrastructure from dsl.py, similar to GPU instruction encoding.
 """
 from dataclasses import dataclass
-from typing import Iterator, ClassVar
+from typing import Iterable, Iterator, ClassVar
 from enum import Enum
 from tinygrad.helpers import getenv, colored
 from tinygrad.renderer.amd.dsl import BitField, FixedBitField, Inst, bits
@@ -650,6 +650,43 @@ def decode(data: bytes) -> Iterator[PacketType]:
     elif packets_since_reset: packets_since_reset.append(pkt)
     else: yield pkt
   yield from packets_since_reset
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# ENCODER
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def make_packet(cls:type[PacketType], time:int=0, **fields) -> PacketType:
+  """Build a packet from field values. The encoding bits are filled in, unset fields are 0."""
+  raw = cls.encoding.set(0)
+  for name, val in fields.items():
+    if name == "encoding" or (field:=cls._fields.get(name)) is None: raise TypeError(f"{cls.__name__} has no field {name!r}")
+    raw = field.set(raw, val)
+  return cls.from_raw(raw, time)
+
+def encode(packets:Iterable[PacketType]) -> bytes:
+  """Pack packets into a raw SQTT stream, the inverse of decode. Each packet takes its own size in nibbles, low nibble first.
+  The stream ends with NOP nibbles: at least 16 so decode reaches the last packet, then up to a 32 byte boundary like the hardware buffer."""
+  nibbles = bytearray()
+  for p in packets: nibbles += bytes((p._raw >> (4 * i)) & 0xF for i in range(p._size_nibbles))
+  nibbles += bytes(16 + (len(nibbles) & 1))
+  out = bytes(nibbles[i] | (nibbles[i + 1] << 4) for i in range(0, len(nibbles), 2))
+  return out + bytes(-len(out) % 32)
+
+def timed_packets(events:Iterable[tuple[int, type[PacketType], dict]]) -> list[PacketType]:
+  """Turn (absolute time, packet class, fields) events, sorted by time, into packets with delta fields.
+  A gap too wide for the packet's own delta field is carried by a TS_DELTA_SHORT or TS_DELTA_OR_MARK packet in front of it."""
+  out:list[PacketType] = []
+  now = 0
+  for t, cls, fields in events:
+    if (gap:=t - now) < 0: raise ValueError(f"events must be sorted by time, got {t} after {now}")
+    delta = cls._fields.get("delta")
+    if gap > (dmax:=delta.mask if delta is not None else 0):
+      if 4 <= gap <= TS_DELTA_SHORT.delta.mask + 4: out.append(make_packet(TS_DELTA_SHORT, now + gap, delta=gap - 4))
+      else: out.append(make_packet(TS_DELTA_OR_MARK, now + gap, delta=gap))
+      gap = 0
+    out.append(make_packet(cls, t, **fields, **({"delta": gap} if dmax else {})))
+    now = t
+  return out
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # MAPPER
