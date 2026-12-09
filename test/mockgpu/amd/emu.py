@@ -1864,8 +1864,18 @@ pm_post_lift = PatternMatcher([
 # instructions that directly read/write PC
 PC_INSTS = ("S_GETPC", "S_SETPC")
 
+# path recording for the SQTT timing model: each wave owns `words` u32s in host memory, [count, block pc, block pc, ...]
+trace_slot = UOp.param(-1, dtypes.int64, name="trace_slot", addrspace=AddrSpace.ALU)
+
+def trace_block(block_pc:int, words:int) -> UOp:
+  """append block_pc to the wave's path, the count keeps growing past the end so the reader sees the overflow"""
+  count = _Ctx.vmem.index(trace_slot).load()
+  entry = _Ctx.vmem.index((trace_slot + 1 + count.cast(dtypes.int64)).valid(count < _c(words - 1)))
+  return UOp.sink(entry.store(_c(block_pc)), _Ctx.vmem.index(trace_slot).store(count + _c(1)), arg=KernelInfo("emu_trace"))
+
 @rewrite_group(replay="emu_process_replay")
-def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
+def lift(code:bytes, arch:str, dispatch:tuple, name:str="", trace:tuple[int, int]|None=None) -> UOp:
+  """trace=(word address, words per wave) records the blocks each wave runs, wave w of workgroup g at word address + (g*n_waves+w)*words"""
   insts = amd_decode(code, "cdna" if arch.startswith("cdna") else arch)
   assert not any(getattr(inst, "op_name", "").startswith(PC_INSTS) for inst in insts.values()), f"instruction stream cannot contain {PC_INSTS}"
   cfg = get_cfg(insts)
@@ -1906,6 +1916,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
     if routed:
       target = cond.where(taken, fallthrough) if len(cfg["paths"][block_pc]) == 2 else taken
       instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
+    if trace is not None: instructions.append(lower_body(trace_block(block_pc, trace[1])))
     bufs = dedup([b for call in instructions for b in call.src[1:] if b.op is Ops.PARAM or b.addrspace is AddrSpace.ALU])
     params = {b:UOp.param(i, b.dtype, b.shape, addrspace=b.addrspace) for i,b in enumerate(bufs)}
     linear = list(params.values())
@@ -1941,6 +1952,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
     call = block_calls[block_pc]
     bufs = call.src_without_body
     values = {_Ctx.scratch_stride:_c(scratch_size)}
+    if trace is not None: values[trace_slot] = _c(trace[0], dtypes.int64) + scopes[0].cast(dtypes.int64) * _c(n_waves * trace[1], dtypes.int64)
     if routed:
       dsts = {kind:dst for dst,kind in cfg["paths"][block_pc].items()}
       values.update({taken:_c(dsts[COND_TAKEN], dtypes.int), fallthrough:_c(dsts[COND_NOT_TAKEN], dtypes.int)} if len(dsts) == 2
@@ -1952,7 +1964,8 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
     # add gates and wave range to the CALL
     w = UOp.range(n_waves, 0, dtype=dtypes.int)
     gates = (UOp.range(params[bufs.index(route)][w].load().eq(params[-1]).cast(dtypes.int), 1, dtype=dtypes.int),) if routed else ()
-    call_args = [p if b.addrspace is AddrSpace.ALU else p.after(*gates, w).shrink(((w*s, (w+1)*s),))
+    call_args = [(p + w.cast(dtypes.int64) * _c(trace[1], dtypes.int64) if trace is not None and b is trace_slot else p)
+                 if b.addrspace is AddrSpace.ALU else p.after(*gates, w).shrink(((w*s, (w+1)*s),))
                  if (s:=buffers[b][1]) else p.after(*gates, w) for b,p in zip(bufs, params)]
     return UOp.group(call.body.call(*call_args), *gates, w).end(*gates).end(w).sink(arg=KernelInfo("emu_waves")).call(*args)
   def emit_dispatch(regions:list[CFGRegion], scopes:tuple[UOp, ...], end:UOp) -> UOp:
@@ -1976,17 +1989,33 @@ dispatch_cache:dict[tuple, UOp] = {}
 
 RELIFT = ContextVar("RELIFT", 0) # lift and recompile to assembly N times
 REPLAY_EMU = ContextVar("REPLAY_EMU", 0)
+SQTT_EMU_MAX_BLOCKS = ContextVar("SQTT_EMU_MAX_BLOCKS", 4096) # blocks recorded per wave for the SQTT model, a longer path is dropped
+SQTT_EMU_TRACE_MB = ContextVar("SQTT_EMU_TRACE_MB", 256)       # memory for the paths of one dispatch, big dispatches record fewer blocks a wave
+
+# host memory the recording kernels write to, reused across dispatches. It only grows, a new address is a new dispatch_cache key
+_trace_arena = (ctypes.c_uint32 * 0)()
+
+def _trace_buffer(words:int) -> int:
+  global _trace_arena
+  if len(_trace_arena) < words: _trace_arena = (ctypes.c_uint32 * max(words, 2 * len(_trace_arena)))()
+  ctypes.memset(_trace_arena, 0, words * 4)
+  return ctypes.addressof(_trace_arena)
 
 def run_asm(lib: int, lib_sz: int, gx: int, gy: int, gz: int, lx: int, ly: int, lz: int, args_ptr: int, rsrc2: int = 0x19c,
-            scratch_size: int = 0, arch: str = "rdna3", name: str = "asm") -> int:
-  """Execute AMD assembly program. scratch_size is private_segment_fixed_size from kernel descriptor (per-lane)."""
+            scratch_size: int = 0, arch: str = "rdna3", name: str = "asm", paths: list[list[int]|None]|None = None) -> int:
+  """Execute AMD assembly program. scratch_size is private_segment_fixed_size from kernel descriptor (per-lane).
+  If paths is a list, it is filled with the pcs every wave executed, in workgroup-major order. A wave whose path is longer than
+  SQTT_EMU_MAX_BLOCKS blocks, or than its share of SQTT_EMU_TRACE_MB, gets None."""
+  n_waves = (lx*ly*lz + _wave_size(arch) - 1) // _wave_size(arch)
+  words = max(1, min(SQTT_EMU_MAX_BLOCKS.value + 1, (SQTT_EMU_TRACE_MB.value << 18) // (gx*gy*gz * n_waves)))  # 1 word: the count only
+  trace = None if paths is None else (_trace_buffer(gx*gy*gz * n_waves * words) // 4, words)
   with Context(DEV=DEV.target('CPU', renderer='LLVM'), NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES="",
                CAPTURE_PROCESS_REPLAY=REPLAY_EMU.value, DEFAULT_FLOAT="float32", DEFAULT_INT="int32", TRANSCENDENTAL=1):
     code = bytes(to_mv(lib, lib_sz))
     dispatch = (gx, gy, gz, lx, ly, lz, rsrc2, scratch_size)
     renderer = Device['CPU'].renderer
-    if (key:=(code, arch, dispatch, name, type(renderer), renderer.target, *(x.value for x in to_program_config))) not in dispatch_cache:
-      dispatch_cache[key] = to_program(lift(code, arch, dispatch, f"emu {name}"), renderer)
+    if (key:=(code, arch, dispatch, name, trace, type(renderer), renderer.target, *(x.value for x in to_program_config))) not in dispatch_cache:
+      dispatch_cache[key] = to_program(lift(code, arch, dispatch, f"emu {name}", trace=trace), renderer)
       relift_lib = code
       for relift_count in range(1, RELIFT.value+1):
         try:
@@ -2003,4 +2032,9 @@ def run_asm(lib: int, lib_sz: int, gx: int, gy: int, gz: int, lx: int, ly: int, 
   with _MXCSRContext():
     linear = compile_linear(UOp(Ops.LINEAR, src=(prg.call(*args),)), cache=True)
     run_linear(link_linear(linear, inputs:=[vmem_buf]), input_uops=inputs, update_stats=False)
+  if paths is not None and trace is not None:
+    blocks = get_cfg(amd_decode(code, "cdna" if arch.startswith("cdna") else arch))["blocks"]
+    for w in range(gx*gy*gz * n_waves):
+      count, rec = _trace_arena[w * words], _trace_arena[w * words + 1:(w + 1) * words]
+      paths.append([pc for b in rec[:count] for pc in blocks[b]] if count < words else None)
   return 0

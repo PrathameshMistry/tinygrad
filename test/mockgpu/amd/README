@@ -7,7 +7,9 @@ Test with `pytest -n12 test/amd/`
 * test/mockgpu/amd/emu.py -- an emulator for RDNA that runs in tinygrad with `DEV=MOCK{KFD|KFD|USB}+AMD`
 * generate.py -- extract assembly format + instruction pseudocode from AMD XML + PDF
 * test/mockgpu/amd/pcode.py -- pseudocode to UOp transformation
-* sqtt.py -- SQTT parser
+* sqtt.py -- SQTT parser and encoder
+* test/mockgpu/amd/sqtt_model.py -- gfx1100 cycle model: turns the wave paths the emulator records into the SQTT trace the mock GPU writes
+* test/mockgpu/amd/sqtt_replay.py -- scores the model against the hardware captures in extra/sqtt/examples/gfx1100
 
 The code should be as readable and deduplicated as possible. emu (in test/mockgpu/amd/) shouldn't be required for dsl.
 
@@ -36,3 +38,6 @@ IMPORTANT: if a test is failing in the emulator, it's an instruction bug. Use DE
 
 Currently, only RDNA3 is well supported, but when finished, this will support RDNA3+RDNA4+CDNA in ~3000 lines.
 Get line count with `cloc --by-file tinygrad/renderer/amd/*.py`
+
+SQTT on the emulator: `DEV=MOCKKFD+AMD SQTT_BUFFER_SIZE=16 VIZ=-2 pytest test/amd/test_sqtt_emu.py`, model accuracy against hardware:
+`python -m test.mockgpu.amd.sqtt_replay extra/sqtt/examples/gfx1100/*.pkl`
