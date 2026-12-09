@@ -1,0 +1,47 @@
+[
+  {
+    "suite": "guide_profiler",
+    "top_level_cases": 1,
+    "junit_reported_tests_including_subtests": 1,
+    "failures": 0,
+    "errors": 1,
+    "skipped": 0,
+    "seconds": "1.105"
+  },
+  {
+    "suite": "guide_rdna3",
+    "top_level_cases": 9,
+    "junit_reported_tests_including_subtests": 9,
+    "failures": 0,
+    "errors": 9,
+    "skipped": 0,
+    "seconds": "2.209"
+  },
+  {
+    "suite": "new_emu",
+    "top_level_cases": 1,
+    "junit_reported_tests_including_subtests": 1,
+    "failures": 0,
+    "errors": 1,
+    "skipped": 0,
+    "seconds": "1.238"
+  },
+  {
+    "suite": "new_encoder",
+    "top_level_cases": 8,
+    "junit_reported_tests_including_subtests": 82,
+    "failures": 2,
+    "errors": 0,
+    "skipped": 0,
+    "seconds": "1.565"
+  },
+  {
+    "suite": "new_model",
+    "top_level_cases": 25,
+    "junit_reported_tests_including_subtests": 25,
+    "failures": 6,
+    "errors": 0,
+    "skipped": 0,
+    "seconds": "2.742"
+  }
+]

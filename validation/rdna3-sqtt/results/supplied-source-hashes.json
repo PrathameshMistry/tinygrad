@@ -1,0 +1,38 @@
+[
+  {
+    "file": "test\\amd\\test_sqtt_emu.py",
+    "sha256": "805CB62D56A1C3BF9C091B288BD4CB67F6D1E08404AA24B16956C8997DC2DE9F"
+  },
+  {
+    "file": "test\\amd\\test_sqtt_encoder.py",
+    "sha256": "0C5B5DE4DFB879EC97BA283AA6D3464D83428FF5E2D2F6E2B227B364855A95C0"
+  },
+  {
+    "file": "test\\amd\\test_sqtt_model.py",
+    "sha256": "EC56B3E84B309A8843CD4375938DF833F6C3B22B14D9F838C1B8C49CC0C734B9"
+  },
+  {
+    "file": "test\\mockgpu\\amd\\amdgpu.py",
+    "sha256": "3C28419E88D4B36E1C61BC5A7457342263A8DB8ADD3F9ABF02E4889F52B0958C"
+  },
+  {
+    "file": "test\\mockgpu\\amd\\emu.py",
+    "sha256": "D9C7AA05A078CF3F78E475CD7CAEFFED3EA028D09EDBE91A854C28F9C95458D7"
+  },
+  {
+    "file": "test\\mockgpu\\amd\\README",
+    "sha256": "830B586ED974ACB641F8A81129BB585D744B07C3C91D5E2A4904BA6C0EA3D500"
+  },
+  {
+    "file": "test\\mockgpu\\amd\\sqtt_model.py",
+    "sha256": "AC51051A576DECCAE61DB9B925305E8BF577D4CB08DF752A66B148E2F718AACF"
+  },
+  {
+    "file": "test\\mockgpu\\amd\\sqtt_replay.py",
+    "sha256": "D67DFD5538A6A1D149E6CCEBC3FC3710C496B5F2DE76439039128DB012286DC5"
+  },
+  {
+    "file": "tinygrad\\renderer\\amd\\sqtt.py",
+    "sha256": "C45DA0B191CD80E8D5018CCBDA3B549622913F0ABD3E7457393895B91166FE2A"
+  }
+]

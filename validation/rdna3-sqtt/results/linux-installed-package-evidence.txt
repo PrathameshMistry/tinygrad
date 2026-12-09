@@ -1,0 +1,7 @@
+software	Install Python and AMD compilation library	2026-12-09T12:07:22.5252443Z  + hypothesis==6.170.35
+software	Install Python and AMD compilation library	2026-12-09T12:07:22.5253402Z  + mypy==2.3.1
+software	Install Python and AMD compilation library	2026-12-09T12:07:22.5254071Z  + numpy==2.5.5
+software	Install Python and AMD compilation library	2026-12-09T12:07:22.5255155Z  + pytest==9.2.0
+software	Install Python and AMD compilation library	2026-12-09T12:07:22.5255422Z  + pytest-xdist==3.8.0
+software	Install Python and AMD compilation library	2026-12-09T12:07:22.5255637Z  + ruff==0.16.4
+software	Install Python and AMD compilation library	2026-12-09T12:07:22.5256160Z  + tinygrad==0.14.0 (from file:///home/runner/work/tinygrad/tinygrad)

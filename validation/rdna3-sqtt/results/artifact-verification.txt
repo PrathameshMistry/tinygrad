@@ -1,0 +1,1 @@
+Verified 35 original artifact files against SHA256SUMS.
